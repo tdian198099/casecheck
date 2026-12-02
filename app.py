@@ -1042,7 +1042,7 @@ if submitted:
 
 
 # =========================================================
-# 9. 搜尋結果與匯出（響應式卡片）
+# 9. 搜尋結果與匯出（精簡列表）
 # =========================================================
 if "search_df" in st.session_state:
     df = st.session_state["search_df"].copy()
@@ -1050,70 +1050,120 @@ if "search_df" in st.session_state:
 
     st.divider()
     st.subheader(f"📋 搜尋結果：{len(df):,} 筆")
+
     metric1, metric2, metric3 = st.columns(3)
     metric1.metric("符合標案", f"{len(df):,} 筆")
     metric2.metric("初篩公告", f"{raw_count:,} 筆")
-    ready_count = sum(1 for _, r in df.iterrows() if r.get("抓取狀態") == "官方頁面已讀取" or any(r.get(k) not in (v, "") for k, v in (("聯絡資訊", EMPTY_CONTACT), ("預算", EMPTY_BUDGET), ("投標期限", EMPTY_DEADLINE), ("開標時間", EMPTY_OPEN_TIME))))
+    ready_count = sum(
+        1 for _, r in df.iterrows()
+        if r.get("抓取狀態") == "官方頁面已讀取"
+        or any(
+            r.get(k) not in (v, "")
+            for k, v in (
+                ("聯絡資訊", EMPTY_CONTACT),
+                ("預算", EMPTY_BUDGET),
+                ("投標期限", EMPTY_DEADLINE),
+                ("開標時間", EMPTY_OPEN_TIME),
+            )
+        )
+    )
     metric3.metric("已取得部分明細", f"{ready_count:,} 筆")
 
     if hit_limit:
-        st.warning("關鍵字搜尋結果超過目前設定的最大翻頁數；可調高翻頁數或縮小日期區間。")
+        st.warning(
+            "⚠️ 關鍵字搜尋結果超過目前設定的最大翻頁數；"
+            "可調高翻頁數或縮小日期區間。"
+        )
 
     if df.empty:
         st.info("查無符合條件的標案。建議放寬日期區間或改選「全部」測試。")
     else:
-        st.caption("明細在搜尋後自動擷取；若來源未公開欄位、API 沒有原始明細網址，或官方網站限制存取，欄位會如實標示未取得。")
-        c1, c2, c3 = st.columns([1, 1, 2])
-        if c1.button("✅ 全選案件", use_container_width=True):
-            st.session_state["search_df"]["選取"] = True
-            for row_index in df.index:
-                st.session_state[f"pick_{row_index}"] = True
-            st.rerun()
-        if c2.button("取消全選", use_container_width=True):
-            st.session_state["search_df"]["選取"] = False
-            for row_index in df.index:
-                st.session_state[f"pick_{row_index}"] = False
-            st.rerun()
-        selected_count = 0
-        for idx, row in df.iterrows():
-            with st.container(border=True):
-                title_col, check_col = st.columns([5, 1])
-                with title_col:
-                    st.markdown(f"**{idx + 1}. {clean_text(row.get('案名')) or '未提供標案名稱'}**")
-                    st.caption(f"{clean_text(row.get('招標機關'))} ｜ 案號：{clean_text(row.get('標案案號'))} ｜ {clean_text(row.get('類型'))}")
-                with check_col:
-                    checked = st.checkbox("選取", value=bool(row.get("選取", False)), key=f"pick_{idx}")
-                    st.session_state["search_df"].at[idx, "選取"] = checked
-                    if checked:
-                        selected_count += 1
-                left, right = st.columns(2)
-                with left:
-                    st.markdown(f"**預算**：{clean_text(row.get('預算')) or EMPTY_BUDGET}")
-                    st.markdown(f"**投標期限**：{clean_text(row.get('投標期限')) or EMPTY_DEADLINE}")
-                    st.markdown(f"**聯絡資訊**：{clean_text(row.get('聯絡資訊')) or EMPTY_CONTACT}")
-                with right:
-                    st.markdown(f"**開標時間**：{clean_text(row.get('開標時間')) or EMPTY_OPEN_TIME}")
-                    st.markdown(f"**公告日期**：{clean_text(row.get('公告時間'))}")
-                    st.markdown(f"**抓取狀態**：{clean_text(row.get('抓取狀態')) or 'API 已查詢'}")
-                url = clean_text(row.get("公告連結"))
-                if url.startswith("http"):
-                    st.markdown(f"[🔗 開啟原始公告]({url})")
+        st.caption(
+            "以下採單列列表顯示，每個標案只佔一列。"
+            "可直接勾選案件，再匯出 Excel；欄位較多時可左右滑動檢視。"
+        )
 
-        selected_rows = st.session_state["search_df"][st.session_state["search_df"]["選取"] == True]
-        st.markdown(f"目前已選取 **{len(selected_rows)}** 筆案件。")
+        select_all_col, clear_col, info_col = st.columns([1, 1, 3])
+        if select_all_col.button("☑️ 全選", use_container_width=True):
+            st.session_state["search_df"]["選取"] = True
+            st.session_state.pop("results_editor", None)
+            st.rerun()
+
+        if clear_col.button("取消全選", use_container_width=True):
+            st.session_state["search_df"]["選取"] = False
+            st.session_state.pop("results_editor", None)
+            st.rerun()
+
+        info_col.caption("列表可直接勾選；手機版可左右滑動查看完整欄位。")
+
+        preferred_columns = [
+            "選取", "案名", "招標機關", "標案案號", "類型", "預算",
+            "投標期限", "開標時間", "公告時間", "聯絡資訊", "抓取狀態", "公告連結",
+        ]
+        display_columns = [c for c in preferred_columns if c in df.columns]
+        display_df = df[display_columns].copy()
+
+        column_config = {
+            "選取": st.column_config.CheckboxColumn(
+                "選取", help="勾選要匯出的標案", default=False, width="small"
+            ),
+            "案名": st.column_config.TextColumn("標案名稱", width="large"),
+            "招標機關": st.column_config.TextColumn("招標機關", width="medium"),
+            "標案案號": st.column_config.TextColumn("標案案號", width="medium"),
+            "類型": st.column_config.TextColumn("公告類型", width="small"),
+            "預算": st.column_config.TextColumn("預算金額", width="medium"),
+            "投標期限": st.column_config.TextColumn("投標期限", width="medium"),
+            "開標時間": st.column_config.TextColumn("開標時間", width="medium"),
+            "公告時間": st.column_config.TextColumn("公告日期", width="small"),
+            "聯絡資訊": st.column_config.TextColumn("聯絡資訊", width="large"),
+            "抓取狀態": st.column_config.TextColumn("抓取狀態", width="medium"),
+            "公告連結": st.column_config.LinkColumn(
+                "原始公告", display_text="開啟公告", width="small"
+            ),
+        }
+
+        edited_df = st.data_editor(
+            display_df,
+            key="results_editor",
+            column_config=column_config,
+            disabled=[c for c in display_columns if c != "選取"],
+            hide_index=True,
+            use_container_width=True,
+            height=min(680, 38 + 36 * max(len(display_df), 1)),
+        )
+
+        st.session_state["search_df"].loc[edited_df.index, "選取"] = (
+            edited_df["選取"].fillna(False).astype(bool)
+        )
+        selected_rows = st.session_state["search_df"][
+            st.session_state["search_df"]["選取"].fillna(False).astype(bool)
+        ]
+        st.markdown(f"目前已選取 **{len(selected_rows):,}** 筆案件。")
+
         if not selected_rows.empty:
             excel_data = to_excel_bytes(selected_rows)
-            filename = f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+            filename = (
+                f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+            )
             st.download_button(
-                label=f"📥 匯出已選取的 {len(selected_rows)} 筆案件為 Excel",
+                label=f"📥 匯出已選取的 {len(selected_rows):,} 筆案件為 Excel",
                 data=excel_data,
                 file_name=filename,
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
                 type="primary",
                 use_container_width=True,
             )
 
         with st.expander("🔧 明細抓取診斷"):
-            st.write("OpenFun API 明細：平行 4 路讀取；官方頁備援：逐筆低頻率讀取。")
+            st.write(
+                "OpenFun API 明細：平行讀取；官方頁備援：逐筆低頻率讀取。"
+            )
             if "抓取狀態" in df.columns:
-                st.dataframe(df[["案名", "標案案號", "抓取狀態"]], use_container_width=True, hide_index=True)
+                st.dataframe(
+                    df[["案名", "標案案號", "抓取狀態"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
