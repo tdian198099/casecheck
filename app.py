@@ -1,7 +1,9 @@
 import time
 from datetime import date, datetime, timedelta
 from io import BytesIO
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse, parse_qs
+from html import unescape
+import re
 
 import pandas as pd
 import requests
@@ -275,6 +277,106 @@ def extract_detail_fields(detail):
         "detail_job_no": job_number,
         "flat": flat,
     }
+
+
+# =========================================================
+# 2.5 官方採購網舊版明細頁備援解析
+# =========================================================
+def extract_pcc_pk(url):
+    """從官方採購網明細網址取出 pkPmsMain。"""
+    try:
+        values = parse_qs(urlparse(clean_text(url)).query)
+        return clean_text((values.get("pkPmsMain") or [""])[0])
+    except Exception:
+        return ""
+
+
+def fetch_official_pcc_detail(url):
+    """讀取舊版政府採購網明細頁，將表格中的欄位轉成標準欄位。
+
+    官方頁面若需驗證、被網站阻擋或改版，會回傳空結果，不影響 API 搜尋列。
+    """
+    result = {
+        "聯絡資訊": EMPTY_CONTACT,
+        "預算": EMPTY_BUDGET,
+        "投標期限": EMPTY_DEADLINE,
+        "開標時間": EMPTY_OPEN_TIME,
+        "案名": "", "標案案號": "", "招標機關": "",
+    }
+    if not clean_text(url).startswith("https://web.pcc.gov.tw/"):
+        return result
+    try:
+        response = requests.get(
+            url, headers={**HEADERS, "Referer": "https://web.pcc.gov.tw/"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        response.encoding = response.apparent_encoding or "utf-8"
+        html = response.text
+    except requests.RequestException:
+        return result
+
+    # 優先以 HTML 表格的相鄰儲存格組成 label/value；兼容 td/th 及巢狀標籤。
+    pairs = []
+    try:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        for table in soup.find_all("table"):
+            for tr in table.find_all("tr"):
+                cells = [" ".join(c.stripped_strings) for c in tr.find_all(["th", "td"], recursive=False)]
+                cells = [clean_text(x).rstrip("：:") for x in cells]
+                for i in range(0, len(cells) - 1, 2):
+                    if cells[i] and cells[i + 1]:
+                        pairs.append((cells[i], cells[i + 1]))
+                for i in range(len(cells) - 1):
+                    if cells[i] and cells[i + 1]:
+                        pairs.append((cells[i], cells[i + 1]))
+        page_text = "\n".join(soup.stripped_strings)
+    except Exception:
+        page_text = unescape(re.sub(r"<[^>]+>", " ", html))
+
+    # 頁面全文亦作備援，支援「欄位名稱：欄位內容」及換行格式。
+    text_blob = clean_text(page_text).replace("：", ":")
+    labels = [
+        ("案名", ("標案名稱", "採購案名稱", "標的名稱")),
+        ("標案案號", ("標案案號", "採購案號", "案號")),
+        ("招標機關", ("機關名稱", "招標機關")),
+        ("預算", ("預算金額", "採購預算")),
+        ("投標期限", ("截止投標", "截止收件", "投標截止時間", "投標期限")),
+        ("開標時間", ("開標時間", "開標日期")),
+    ]
+    for label, aliases in labels:
+        found = ""
+        for key, value in pairs:
+            if any(alias in key for alias in aliases) and value:
+                found = value
+                break
+        if not found:
+            for alias in aliases:
+                m = re.search(re.escape(alias) + r"\s*[:：]?\s*([^\n]{1,160})", page_text)
+                if m:
+                    found = clean_text(m.group(1))
+                    break
+        if found:
+            result[label] = found
+
+    contact_items = []
+    for key, value in pairs:
+        if is_contact_key(key) and "是否" not in key and value:
+            item = f"{key}: {value}"
+            if item not in contact_items:
+                contact_items.append(item)
+    if contact_items:
+        result["聯絡資訊"] = " | ".join(contact_items)
+    else:
+        # 常見舊版欄位可能在整頁文字而非表格標籤內
+        for label in ("聯絡人", "聯絡電話", "傳真", "電子郵件信箱"):
+            m = re.search(re.escape(label) + r"\s*[:：]?\s*([^\n]{1,100})", page_text)
+            if m:
+                contact_items.append(f"{label}: {clean_text(m.group(1))}")
+        if contact_items:
+            result["聯絡資訊"] = " | ".join(contact_items)
+    return result
 
 
 # =========================================================
@@ -733,6 +835,21 @@ def enrich_rows_with_detail(df, indices):
             if merged.get("採購網連結", "").startswith("http"):
                 updated.at[index, "公告連結"] = merged["採購網連結"]
 
+        # OpenFun 歷程缺欄位時，嘗試讀取官方舊版明細頁（含 pkPmsMain）。
+        official_url = clean_text(updated.at[index, "公告連結"])
+        pk_value = extract_pcc_pk(official_url)
+        if pk_value:
+            official = fetch_official_pcc_detail(official_url)
+            for field in ("聯絡資訊", "預算", "投標期限", "開標時間"):
+                empty_value = {
+                    "聯絡資訊": EMPTY_CONTACT,
+                    "預算": EMPTY_BUDGET,
+                    "投標期限": EMPTY_DEADLINE,
+                    "開標時間": EMPTY_OPEN_TIME,
+                }[field]
+                if clean_text(updated.at[index, field]) in ("", empty_value) and official[field] != empty_value:
+                    updated.at[index, field] = official[field]
+
         progress.progress(
             count / total,
             text=f"正在補抓單筆標案明細（{count}/{total}）...",
@@ -784,7 +901,7 @@ def to_excel_bytes(df):
 # 8. 主畫面
 # =========================================================
 st.title("🏛️ 政府採購網標案搜尋與匯出系統")
-st.caption("標案完整明細由 OpenFun API /api/tender 取得，再依公告類型擷取可用欄位。")
+st.caption("搜尋後自動逐筆取得 OpenFun API 公告歷程；欄位不足時再嘗試官方採購網明細頁。")
 
 db_info = get_db_info()
 if db_info:
@@ -823,6 +940,11 @@ with st.form("search_form"):
             index=1,
         )
 
+    official_detail_url = st.text_input(
+        "官方採購網明細網址（選填；可貼上 searchTenderDetail?pkPmsMain=...）",
+        placeholder="https://web.pcc.gov.tw/tps/QueryTender/query/searchTenderDetail?pkPmsMain=...",
+    )
+
     col4, col5, col6 = st.columns([1.5, 1.5, 1])
 
     with col4:
@@ -856,7 +978,7 @@ if submitted:
     if start_date > end_date:
         st.error("❌ 起始日期不能晚於結束日期！")
     else:
-        with st.spinner("正在快速搜尋公告清單（完整明細可於搜尋後勾選補抓）..."):
+        with st.spinner("正在搜尋公告並自動逐筆取得完整明細，案件較多時需要一些時間..."):
             result_df, raw_count, hit_limit = search_tenders(
                 keyword_input,
                 job_input,
@@ -865,6 +987,28 @@ if submitted:
                 end_date,
                 max_pages=int(max_pages),
             )
+
+            # 使用者貼入官方明細網址時，額外讀取該筆頁面，避免它不在目前日期搜尋結果內。
+            direct_url = clean_text(official_detail_url)
+            if direct_url and extract_pcc_pk(direct_url):
+                direct_fields = fetch_official_pcc_detail(direct_url)
+                if any(direct_fields[k] not in (EMPTY_CONTACT, EMPTY_BUDGET, EMPTY_DEADLINE, EMPTY_OPEN_TIME) for k in ("聯絡資訊", "預算", "投標期限", "開標時間")):
+                    extra = {
+                        "選取": False,
+                        "案名": direct_fields["案名"] or "（由官方明細網址讀取）",
+                        "標案案號": direct_fields["標案案號"],
+                        "招標機關": direct_fields["招標機關"],
+                        "機關代碼": "", "原始日期": "", "原始類型": "官方明細頁",
+                        "類型": "官方明細頁", "聯絡資訊": direct_fields["聯絡資訊"],
+                        "預算": direct_fields["預算"], "公告時間": "",
+                        "投標期限": direct_fields["投標期限"],
+                        "開標時間": direct_fields["開標時間"], "公告連結": direct_url,
+                    }
+                    result_df = pd.concat([result_df, pd.DataFrame([extra])], ignore_index=True)
+
+            # 搜尋完成即自動補齊所有結果，不再要求勾選或手動按補抓。
+            if not result_df.empty:
+                result_df = enrich_rows_with_detail(result_df, result_df.index.tolist())
 
             st.session_state["search_df"] = result_df
             st.session_state["search_meta"] = (raw_count, hit_limit)
@@ -884,10 +1028,7 @@ if "search_df" in st.session_state:
     st.subheader(
         f"📋 搜尋結果（符合條件 {len(df)} 筆／初篩公告 {raw_count} 筆）"
     )
-    st.caption(
-        "⚡ 目前為速度優先模式：搜尋階段不逐筆讀取完整歷程；"
-        "聯絡資訊、預算、投標期限、開標時間請勾選案件後使用「補抓完整明細」。"
-    )
+    st.caption("✅ 搜尋完成後已自動逐筆取得完整公告歷程；若官方頁面限制存取，欄位會保留未提供狀態，不會刪除標案。")
 
     if hit_limit:
         st.warning(
@@ -960,31 +1101,6 @@ if "search_df" in st.session_state:
         selected_indices = edited_df.index[
             edited_df["選取"] == True
         ].tolist()
-
-        action1, action2 = st.columns([2, 2])
-
-        with action1:
-            if selected_indices and st.button(
-                f"🔎 補抓已勾選 {len(selected_indices)} 筆完整明細",
-                use_container_width=True,
-            ):
-                st.session_state["search_df"] = enrich_rows_with_detail(
-                    st.session_state["search_df"],
-                    selected_indices,
-                )
-                st.rerun()
-
-        with action2:
-            top_n = min(len(df), 20)
-            if top_n and st.button(
-                f"⚡ 補抓前 {top_n} 筆完整明細",
-                use_container_width=True,
-            ):
-                st.session_state["search_df"] = enrich_rows_with_detail(
-                    st.session_state["search_df"],
-                    list(range(top_n)),
-                )
-                st.rerun()
 
         selected_rows = st.session_state["search_df"][
             st.session_state["search_df"]["選取"] == True
