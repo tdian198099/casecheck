@@ -175,15 +175,10 @@ def matches_tender_type(r_type: str, tender_type: str) -> bool:
         return any(kw in r_type for kw in ("招標", "更正"))
     return tender_type in r_type
 
-def is_tender_or_amendment_stage(r_type: str) -> bool:
-    """判斷該公告是否屬於招標或更正階段"""
-    return any(kw in r_type for kw in ("招標", "更正"))
-
 def search_tenders(
     keyword: str,
     job_no: str,
     tender_type: str,
-    include_stage_history: bool,
     start_date: datetime,
     end_date: datetime,
     max_pages: int = 25
@@ -261,21 +256,10 @@ def search_tenders(
             if not (match_main or match_extra):
                 continue
 
-        type_matched = matches_tender_type(r_type, tender_type)
-        stage_matched = False
-
-        # 選「招標公告」時，若日期區間內有異動但該筆單列類型非招標/更正，可查歷程確認該案是否屬招標/更正階段
-        if not type_matched and include_stage_history and tender_type == "招標公告" and r_unit_id and combined_job_no:
-            hist_records = fetch_tender_records(r_unit_id, combined_job_no)
-            if any(is_tender_or_amendment_stage(str(h.get("brief", {}).get("type", ""))) for h in hist_records):
-                stage_matched = True
-
-        if not (type_matched or stage_matched):
+        if not matches_tender_type(r_type, tender_type):
             continue
 
-        display_type = r_type if type_matched or not stage_matched else f"{r_type}（含招標/更正歷程）"
-
-        dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, display_type)
+        dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, r_type)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
@@ -291,7 +275,7 @@ def search_tenders(
             "機關代碼": r_unit_id,
             "原始日期": r_date_raw,
             "原始類型": r_type,
-            "類型": display_type,
+            "類型": r_type,
             "聯絡資訊": extra["聯絡資訊"],
             "預算": extra["預算"],
             "公告時間": r_date_fmt,
@@ -300,7 +284,7 @@ def search_tenders(
             "公告連結": final_url
         })
 
-    return pd.DataFrame(parsed_rows), len(raw_records), hit_page_limit
+    return pd.DataFrame(parsed_rows), len(raw_records), hit_limit
 
 def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
     """針對指定列呼叫 /api/tender 補齊該次公告的聯絡資訊、預算、投標期限與開標時間"""
@@ -373,11 +357,6 @@ with st.form("search_form"):
     with col6:
         max_pages = st.number_input("關鍵字最大翻頁數", min_value=5, max_value=100, value=25, step=5)
 
-    include_stage_history = st.checkbox(
-        "日期區間內有異動，且該案本身屬於「招標／更正」階段也一併納入（選擇「招標公告」時生效）",
-        value=True
-    )
-
     submitted = st.form_submit_button("🔍 開始搜尋採購網公告", type="primary", use_container_width=True)
 
 if submitted:
@@ -389,7 +368,6 @@ if submitted:
                 kw_input,
                 job_input,
                 type_input,
-                include_stage_history,
                 start_d,
                 end_d,
                 max_pages=int(max_pages)
