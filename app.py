@@ -778,7 +778,7 @@ def enrich_rows_with_detail(df, indices, clear_cache_for_targets=False):
             merged = merge_tender_fields(history)
             latest_status = get_latest_status(history, clean_text(updated.at[index, "原始類型"]))
             updated.at[index, "類型"] = latest_status
-            for field, empty in (
+         for field, empty in (
                 ("聯絡資訊", EMPTY_CONTACT),
                 ("預算", EMPTY_BUDGET),
                 ("投標期限", EMPTY_DEADLINE),
