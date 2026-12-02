@@ -1,181 +1,95 @@
+import time
+from datetime import date, datetime, timedelta
+from io import BytesIO
+from urllib.parse import urlencode
 
-    if hit_limit:
-        st.warning(
-            "⚠️ 關鍵字搜尋結果超過目前設定的最大翻頁數；"
-            "若有漏件，可調高翻頁數或縮小日期區間。"
-        )
+import pandas as pd
+import requests
+import streamlit as st
 
-    if df.empty:
-        st.info(
-            "查無符合條件的標案。建議放寬日期區間、改選「全部」測試，"
-            "或確認資料庫是否已收錄目標公告。"
-        )
 
-    else:
-        col_all, col_none, _, _ = st.columns([1, 1.2, 2.3, 3.5])
+# =========================================================
+# 0. 基本設定
+# =========================================================
+st.set_page_config(
+    page_title="政府採購標案搜尋系統",
+    page_icon="🏛️",
+    layout="wide",
+)
 
-        if col_all.button("✅ 全選"):
-            st.session_state["search_df"]["選取"] = True
-            st.rerun()
+API_BASE = "https://pcc-api.openfun.app/api"
+VIEWER_BASE = "https://openfunltd.github.io/pcc-viewer/tender.html"
+PCC_DETAIL_BASE = "https://web.pcc.gov.tw/tps/QueryTender/query/searchTenderDetail"
 
-        if col_none.button("⬜ 取消全選"):
-            st.session_state["search_df"]["選取"] = False
-            st.rerun()
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
 
-        hidden_columns = {"機關代碼", "原始日期", "原始類型"}
-        display_columns = [
-            column for column in df.columns
-            if column not in hidden_columns
-        ]
+REQUEST_TIMEOUT = 20
+REQUEST_PAUSE_SECONDS = 0.15
 
-        edited_df = st.data_editor(
-            df[display_columns],
-            column_config={
-                "選取": st.column_config.CheckboxColumn(
-                    "勾選",
-                    default=False,
-                    width="small",
-                ),
-                "公告連結": st.column_config.LinkColumn(
-                    "公告檢視頁",
-                    display_text="🔗 開啟公告頁",
-                    width="small",
-                ),
-                "案名": st.column_config.TextColumn(
-                    "標案名稱",
-                    width="large",
-                ),
-                "聯絡資訊": st.column_config.TextColumn(
-                    "聯絡資訊",
-                    width="large",
-                ),
-            },
-            disabled=[
-                "案名",
-                "標案案號",
-                "招標機關",
-                "類型",
-                "聯絡資訊",
-                "預算",
-                "公告時間",
-                "投標期限",
-                "開標時間",
-                "公告連結",
-            ],
-            hide_index=True,
-            use_container_width=True,
-        )
+EMPTY_CONTACT = "詳見原公告"
+EMPTY_BUDGET = "未公開 / 詳見公告"
+EMPTY_DEADLINE = "未提供"
+EMPTY_OPEN_TIME = "未提供"
 
-        st.session_state["search_df"]["選取"] = edited_df["選取"].values
-        selected_indices = edited_df.index[
-            edited_df["選取"] == True
-        ].tolist()
+CONTACT_KEYWORDS = (
+    "聯絡人", "聯絡電話", "聯絡電話號碼", "承辦人", "承辦單位",
+    "電話", "傳真", "電子郵件", "電子信箱", "信箱", "e-mail", "email",
+)
+BUDGET_KEYWORDS = ("預算金額", "預算金額級距", "採購預算")
+DEADLINE_KEYWORDS = (
+    "截止投標", "截止收件", "投標截止", "投標期限", "截標",
+    "收件截止", "截止日期", "截止時間",
+)
+OPEN_TIME_KEYWORDS = ("開標時間", "開標日期", "開標日時")
+JOB_NUMBER_KEYWORDS = ("標案案號", "採購案號", "案號")
 
-        action1, action2 = st.columns([2, 2])
 
-        with action1:
-            if selected_indices and st.button(
-                f"🔎 補抓已勾選 {len(selected_indices)} 筆完整明細",
-                use_container_width=True,
-            ):
-                st.session_state["search_df"] = enrich_rows_with_detail(
-                    st.session_state["search_df"],
-                    selected_indices,
-                )
+# =========================================================
+# 1. 登入驗證
+# =========================================================
+def check_password():
+    if st.session_state.get("password_correct", False):
+        return True
+
+    st.title("🔒 系統登入")
+    st.markdown("請輸入存取密碼以使用政府採購標案查詢系統。")
+
+    with st.form("login_form"):
+        password = st.text_input("密碼", type="password")
+        submitted = st.form_submit_button("登入", type="primary")
+
+        if submitted:
+            # 正式部署請在 Streamlit Secrets 設定 APP_PASSWORD。
+            correct_password = st.secrets.get("APP_PASSWORD", "1234")
+            if password == correct_password:
+                st.session_state["password_correct"] = True
                 st.rerun()
+            else:
+                st.error("❌ 密碼錯誤，請重新輸入。")
 
-        with action2:
-            top_n = min(len(df), 20)
-            if top_n and st.button(
-                f"⚡ 補抓前 {top_n} 筆完整明細",
-                use_container_width=True,
-            ):
-                st.session_state["search_df"] = enrich_rows_with_detail(
-                    st.session_state["search_df"],
-                    list(range(top_n)),
-                )
-                st.rerun()
+    return False
 
-        selected_rows = st.session_state["search_df"][
-            st.session_state["search_df"]["選取"] == True
-        ]
 
-        st.markdown(f"目前已勾選 **{len(selected_rows)}** 筆案件。")
+if not check_password():
+    st.stop()
 
-        if not selected_rows.empty:
-            excel_data = to_excel_bytes(selected_rows)
-            filename = (
-                f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-            )
 
-            st.download_button(
-                label=(
-                    f"📥 匯出已勾選的 {len(selected_rows)} 筆案件為 Excel (.xlsx)"
-                ),
-                data=excel_data,
-                file_name=filename,
-                mime=(
-                    "application/vnd.openxmlformats-officedocument."
-                    "spreadsheetml.sheet"
-                ),
-                type="primary",
-            )
+# =========================================================
+# 2. 共用工具
+# =========================================================
+def clean_text(value):
+    """將 API 欄位轉成乾淨字串；保留數字 0。"""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return ""
+    text = " ".join(str(value).split()).strip()
+    return "" if text.lower() in {"none", "null", "nan"} else text
 
-            with st.expander(
-                "🛠️ 除錯檢視：第一筆勾選案件的 /api/tender 原始資料"
-            ):
-                first_row = selected_rows.iloc[0]
-                raw_url = f"{API_BASE}/tender"
-
-                st.caption(
-                    f"API：{raw_url} ｜ "
-                    f"unit_id={first_row.get('機關代碼', '')} ｜ "
-                    f"job_number={first_row.get('標案案號', '')}"
-                )
-
-                payload = request_json(
-                    raw_url,
-                    params={
-                        "unit_id": clean_text(first_row.get("機關代碼")),
-                        "job_number": clean_text(first_row.get("標案案號")),
-                    },
-                )
-
-                if payload is None:
-                    st.error("讀取 API 原始 JSON 失敗。")
-                else:
-                    st.json(payload)
-
-                    records = (
-                        payload.get("records", [])
-                        if isinstance(payload, dict)
-                        else []
-                    )
-
-                    if records:
-                        latest = latest_record(records)
-                        st.markdown("**最新公告 detail 攤平欄位：**")
-                        st.json(
-                            flatten_detail(
-                                latest.get("detail", {})
-                                if isinstance(latest, dict)
-                                else {}
-                            )
-                        )
-
-                        st.markdown("**依本程式判斷的公告歷程：**")
-                        history_table = []
-                        for item in sort_records_newest_first(records):
-                            history_table.append({
-                                "日期": get_record_date(item),
-                                "類型": get_record_type(item),
-                                "案名": get_record_title(item),
-                                "是否招標流程": is_tender_stage_type(
-                                    get_record_type(item)
-                                ),
-                            })
-                        st.dataframe(
-                            pd.DataFrame(history_table),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
