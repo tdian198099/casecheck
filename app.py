@@ -348,7 +348,7 @@ if db_info:
 with st.form("search_form"):
     col1, col2, col3 = st.columns([2, 1.5, 1.5])
     with col1:
-        kw_input = st.text_input("標案名稱關鍵字（部分字串）", placeholder="例如：資訊系統、清潔、工程...")
+        kw_input = st.text_input("標案名稱關鍵字（使用字串空格搜尋）", placeholder="例如：資訊 系統、工程...")
     with col2:
         job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：115A001 或 PD15907L226")
     with col3:
