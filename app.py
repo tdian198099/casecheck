@@ -387,7 +387,9 @@ def fetch_tender_records(unit_id, job_number):
     return records
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_search_page(endpoint, params):
+    """搜尋公告清單快取 5 分鐘，避免相同條件重複呼叫 API。"""
     payload = request_json(f"{API_BASE}/{endpoint}", params=params)
     if isinstance(payload, dict):
         records = payload.get("records", [])
@@ -640,19 +642,16 @@ def search_tenders(
             current += timedelta(days=1)
             time.sleep(REQUEST_PAUSE_SECONDS)
 
-    # 先依機關代碼 + 案號分組，避免同一標案多筆公告重複顯示。
+    # 速度優先：搜尋階段只整理搜尋 API 已回傳的公告，不逐筆呼叫 /api/tender。
+    # 完整聯絡人、預算、投標期限、開標時間，改由使用者選取後再補抓。
+    grouped_records = {}
     grouped = {}
-    history_cache = {}
 
     for record in raw_records:
         if not isinstance(record, dict):
             continue
 
         unit_id = clean_text(record.get("unit_id"))
-        brief = record.get("brief") or {}
-        if not isinstance(brief, dict):
-            brief = {}
-
         detail = record.get("detail") or {}
         if not isinstance(detail, dict):
             detail = {}
@@ -661,54 +660,38 @@ def search_tenders(
         if not job_number:
             job_number = extract_detail_fields(detail)["detail_job_no"]
 
-        if not unit_id or not job_number:
-            # 缺少識別碼時，仍可在「全部」或直接類型查詢中顯示單筆公告。
-            if job_no and job_no not in job_number.lower():
-                continue
-            if not matches_tender_type(get_record_type(record), tender_type):
-                continue
-            history = [record]
-            row = build_enriched_row(record, history)
-            key = (unit_id, job_number, get_record_date(record), get_record_type(record))
-            grouped[key] = row
-            continue
-
         if job_no and job_no not in job_number.lower():
             continue
 
-        key = (unit_id, job_number)
-        if key not in history_cache:
-            history_cache[key] = fetch_tender_records(unit_id, job_number)
-            time.sleep(REQUEST_PAUSE_SECONDS)
-
-        history = history_cache[key] or [record]
-        ordered_history = sort_records_newest_first(history)
-        latest = latest_record(ordered_history)
-        latest_type = get_record_type(latest) if latest else get_record_type(record)
-
-        # 公告日期範圍以「搜尋到的公告」為準；一個標案只顯示一列。
-        in_range_records = [
-            item for item in history
-            if record_matches_date(item, start_int, end_int)
-        ]
-        if not in_range_records:
-            in_range_records = [
-                item for item in raw_records
-                if clean_text(item.get("unit_id")) == unit_id
-                and clean_text(item.get("job_number")) == job_number
-                and record_matches_date(item, start_int, end_int)
-            ]
-        if not in_range_records:
+        if not unit_id or not job_number:
+            # 缺少機關代碼或案號時，保留可辨識的單筆公告。
+            if matches_tender_type(get_record_type(record), tender_type):
+                row = build_enriched_row(record, [record])
+                key = (
+                    unit_id,
+                    job_number,
+                    get_record_date(record),
+                    get_record_type(record),
+                )
+                grouped[key] = row
             continue
 
-        # 選擇日期範圍內最新的公告作為該列公告時間/連結代表。
-        representative = sort_records_newest_first(in_range_records)[0]
+        key = (unit_id, job_number)
+        grouped_records.setdefault(key, []).append(record)
+
+    # 同一標案只顯示一列；以本次搜尋日期範圍內最新公告作為代表。
+    for key, notices in grouped_records.items():
+        ordered_notices = sort_records_newest_first(notices)
+        if not ordered_notices:
+            continue
+
+        latest_notice = ordered_notices[0]
+        latest_type = get_record_type(latest_notice)
 
         if tender_type == "招標公告":
-            # 有任何公開招標流程公告即可納入；但排除只有更正決標的歷程。
             if not any(
                 is_tender_stage_type(get_record_type(item))
-                for item in history
+                for item in ordered_notices
             ):
                 continue
         elif tender_type == "無法決標":
@@ -720,13 +703,13 @@ def search_tenders(
         elif tender_type != "全部":
             if not any(
                 matches_tender_type(get_record_type(item), tender_type)
-                for item in in_range_records
+                for item in ordered_notices
             ):
                 continue
 
-        # 同一標案在日期範圍內若最新狀態為無法決標，類型顯示無法決標。
-        row = build_enriched_row(representative, history)
-        grouped[key] = row
+        representative = latest_notice
+        # 此時 history 只傳入搜尋結果中的代表公告，避免觸發逐案歷程查詢。
+        grouped[key] = build_enriched_row(representative, [representative])
 
     rows = list(grouped.values())
     rows.sort(
@@ -898,7 +881,7 @@ if submitted:
     if start_date > end_date:
         st.error("❌ 起始日期不能晚於結束日期！")
     else:
-        with st.spinner("正在向政府採購資料庫抓取資料，請稍候..."):
+        with st.spinner("正在快速搜尋公告清單（完整明細可於搜尋後勾選補抓）..."):
             result_df, raw_count, hit_limit = search_tenders(
                 keyword_input,
                 job_input,
@@ -925,6 +908,10 @@ if "search_df" in st.session_state:
     st.divider()
     st.subheader(
         f"📋 搜尋結果（符合條件 {len(df)} 筆／初篩公告 {raw_count} 筆）"
+    )
+    st.caption(
+        "⚡ 目前為速度優先模式：搜尋階段不逐筆讀取完整歷程；"
+        "聯絡資訊、預算、投標期限、開標時間請勾選案件後使用「補抓完整明細」。"
     )
 
     if hit_limit:
