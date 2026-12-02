@@ -19,6 +19,7 @@ st.set_page_config(
 
 API_BASE = "https://pcc-api.openfun.app/api"
 VIEWER_BASE = "https://openfunltd.github.io/pcc-viewer/tender.html"
+PCC_DETAIL_BASE = "https://web.pcc.gov.tw/tps/QueryTender/query/searchTenderDetail"
 
 HEADERS = {
     "User-Agent": (
@@ -281,30 +282,90 @@ def get_db_info():
     return payload if isinstance(payload, dict) else None
 
 
+# OpenFun API 未帶 columns[] 時，records 通常只有公告摘要，detail 不會完整提供。
+# 未使用 API Token 時，每次最多指定 3 個 columns，因此分批索取。
+TENDER_DETAIL_COLUMN_BATCHES = [
+    [
+        "機關資料:聯絡人",
+        "機關資料:聯絡電話",
+        "機關資料:傳真號碼",
+    ],
+    [
+        "機關資料:電子郵件信箱",
+        "採購資料:預算金額",
+        "領投開標:截止投標",
+    ],
+    [
+        "領投開標:開標時間",
+    ],
+]
+
+
+def _history_record_key(record):
+    brief = record.get("brief") or {}
+    if not isinstance(brief, dict):
+        brief = {}
+    return (
+        clean_text(record.get("date")),
+        clean_text(record.get("filename")),
+        clean_text(record.get("job_number")),
+        clean_text(brief.get("type")),
+        clean_text(brief.get("title")),
+    )
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tender_records(unit_id, job_number):
-    """取得同一標案的完整公告歷程。"""
+    """取得標案完整歷程，並用 columns[] 分批要求欄位明細。"""
     unit_id = clean_text(unit_id)
     job_number = clean_text(job_number)
-
     if not unit_id or not job_number:
         return []
 
-    payload = request_json(
-        f"{API_BASE}/tender",
-        params={"unit_id": unit_id, "job_number": job_number},
-    )
+    endpoint = f"{API_BASE}/tender"
+    base_params = [
+        ("unit_id", unit_id),
+        ("job_number", job_number),
+    ]
 
-    if isinstance(payload, dict):
-        records = payload.get("records")
-        if isinstance(records, list):
-            return [r for r in records if isinstance(r, dict)]
+    records = []
+    # 每批最多 3 欄；第一批同時取得公告歷程，避免額外打一個無 detail 的請求。
+    for batch_index, columns in enumerate(TENDER_DETAIL_COLUMN_BATCHES):
+        params = list(base_params)
+        params.extend(("columns[]", column) for column in columns)
+        detail_payload = request_json(endpoint, params=params)
+        if not isinstance(detail_payload, dict):
+            continue
 
-        # 相容 API 偶爾回傳單筆 detail 的形式。
-        if isinstance(payload.get("detail"), dict):
-            return [payload]
+        detail_records = detail_payload.get("records", [])
+        if not isinstance(detail_records, list):
+            continue
 
-    return []
+        detail_map = {
+            _history_record_key(item): item
+            for item in detail_records
+            if isinstance(item, dict)
+        }
+
+        if batch_index == 0:
+            records = [dict(item) for item in detail_records if isinstance(item, dict)]
+            continue
+
+        for record in records:
+            matched = detail_map.get(_history_record_key(record))
+            if not matched:
+                continue
+            incoming_detail = matched.get("detail")
+            if isinstance(incoming_detail, dict):
+                existing_detail = record.get("detail")
+                if not isinstance(existing_detail, dict):
+                    existing_detail = {}
+                existing_detail.update(incoming_detail)
+                record["detail"] = existing_detail
+            if matched.get("source_url"):
+                record["source_url"] = matched["source_url"]
+
+    return records
 
 
 def fetch_search_page(endpoint, params):
@@ -352,6 +413,20 @@ def choose_tender_records(records):
     ]
 
 
+
+def get_record_source_url(record):
+    """取得 OpenFun API 提供的政府採購網原始公告網址。"""
+    detail = record.get("detail")
+    candidates = [record.get("source_url")]
+    if isinstance(detail, dict):
+        candidates.append(detail.get("source_url"))
+    for value in candidates:
+        url = clean_text(value)
+        if url.startswith("https://web.pcc.gov.tw/"):
+            return url
+    return ""
+
+
 def merge_tender_fields(records):
     """
     欄位優先順序：
@@ -367,7 +442,6 @@ def merge_tender_fields(records):
         "投標期限": EMPTY_DEADLINE,
         "開標時間": EMPTY_OPEN_TIME,
         "採購網連結": "",
-        "欄位來源": {},
     }
 
     for record in candidates:
@@ -384,18 +458,9 @@ def merge_tender_fields(records):
 
             if merged[field] == empty_value and fields[field] != empty_value:
                 merged[field] = fields[field]
-                merged["欄位來源"][field] = {
-                    "date": get_record_date(record),
-                    "type": get_record_type(record),
-                }
 
-        # 原始政府採購網網址優先取公告層級的 source_url。
-        source_url = clean_text(
-            record.get("source_url")
-            or record.get("url")
-            or (detail.get("source_url") if isinstance(detail, dict) else "")
-            or (detail.get("url") if isinstance(detail, dict) else "")
-        )
+        # 保存 API 提供的政府採購網原始公告網址。
+        source_url = get_record_source_url(record)
         if source_url.startswith("http") and not merged["採購網連結"]:
             merged["採購網連結"] = source_url
 
@@ -471,34 +536,8 @@ def build_enriched_row(record, history):
         "公告時間": date_display,
         "投標期限": merged["投標期限"],
         "開標時間": merged["開標時間"],
-        "欄位來源": format_field_sources(merged.get("欄位來源", {})),
         "公告連結": source_url,
     }
-
-
-def format_field_sources(sources):
-    if not sources:
-        return "未取得"
-    parts = []
-    for field, info in sources.items():
-        parts.append(
-            f"{field}：{info.get('date', '')} {info.get('type', '')}".strip()
-        )
-    return " | ".join(parts)
-
-
-# =========================================================
-# 5. 搜尋邏輯
-# =========================================================
-def record_matches_date(record, start_int, end_int):
-    value = get_record_date(record)
-    if not value.isdigit():
-        return True
-    try:
-        number = int(value)
-        return start_int <= number <= end_int
-    except ValueError:
-        return True
 
 
 def matches_tender_type(record_type, tender_type):
@@ -712,9 +751,6 @@ def enrich_rows_with_detail(df, indices):
             updated.at[index, "預算"] = merged["預算"]
             updated.at[index, "投標期限"] = merged["投標期限"]
             updated.at[index, "開標時間"] = merged["開標時間"]
-            updated.at[index, "欄位來源"] = format_field_sources(
-                merged.get("欄位來源", {})
-            )
             updated.at[index, "類型"] = latest_status
 
             if merged.get("採購網連結", "").startswith("http"):
@@ -771,6 +807,7 @@ def to_excel_bytes(df):
 # 8. 主畫面
 # =========================================================
 st.title("🏛️ 政府採購網標案搜尋與匯出系統")
+st.caption("標案欄位由 OpenFun API columns[] 分批取得；未使用 API Token 時每批最多 3 個欄位。")
 
 db_info = get_db_info()
 if db_info:
@@ -921,10 +958,6 @@ if "search_df" in st.session_state:
                     "聯絡資訊",
                     width="large",
                 ),
-                "欄位來源": st.column_config.TextColumn(
-                    "欄位來源（公告日期/類型）",
-                    width="large",
-                ),
             },
             disabled=[
                 "案名",
@@ -936,7 +969,6 @@ if "search_df" in st.session_state:
                 "公告時間",
                 "投標期限",
                 "開標時間",
-                "欄位來源",
                 "公告連結",
             ],
             hide_index=True,
