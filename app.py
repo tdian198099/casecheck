@@ -301,24 +301,8 @@ def get_db_info():
     return payload if isinstance(payload, dict) else None
 
 
-# OpenFun API 未帶 columns[] 時，records 通常只有公告摘要，detail 不會完整提供。
-# 未使用 API Token 時，每次最多指定 3 個 columns，因此分批索取。
-TENDER_DETAIL_COLUMN_BATCHES = [
-    [
-        "機關資料:聯絡人",
-        "機關資料:聯絡電話",
-        "機關資料:傳真號碼",
-    ],
-    [
-        "機關資料:電子郵件信箱",
-        "採購資料:預算金額",
-        "領投開標:截止投標",
-    ],
-    [
-        "領投開標:開標時間",
-    ],
-]
-
+# /api/tender 本身會回傳單一標案的完整公告歷程與明細。
+# columns[] 是搜尋/清單類端點的選擇性欄位參數，不應套用在 /api/tender。
 
 def _history_record_key(record):
     brief = record.get("brief") or {}
@@ -335,56 +319,42 @@ def _history_record_key(record):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tender_records(unit_id, job_number):
-    """取得標案完整歷程，並用 columns[] 分批要求欄位明細。"""
+    """一次取得標案完整公告歷程；不對 /api/tender 傳送 columns[]。"""
     unit_id = clean_text(unit_id)
     job_number = clean_text(job_number)
     if not unit_id or not job_number:
         return []
 
     endpoint = f"{API_BASE}/tender"
-    base_params = [
-        ("unit_id", unit_id),
-        ("job_number", job_number),
-    ]
+    params = {
+        "unit_id": unit_id,
+        "job_number": job_number,
+    }
+    payload = request_json(endpoint, params=params)
+    if isinstance(payload, list):
+        records = payload
+    elif isinstance(payload, dict):
+        records = payload.get("records", [])
+        # 相容 API 若直接以 notices 回傳公告歷程的格式。
+        if not isinstance(records, list):
+            records = payload.get("notices", [])
+    else:
+        return []
 
-    records = []
-    # 每批最多 3 欄；第一批同時取得公告歷程，避免額外打一個無 detail 的請求。
-    for batch_index, columns in enumerate(TENDER_DETAIL_COLUMN_BATCHES):
-        params = list(base_params)
-        params.extend(("columns[]", column) for column in columns)
-        detail_payload = request_json(endpoint, params=params)
-        if not isinstance(detail_payload, dict):
+    if not isinstance(records, list):
+        return []
+
+    # 保留完整 detail 原始結構，後續由 flatten_detail 遞迴擷取欄位。
+    cleaned_records = []
+    for item in records:
+        if not isinstance(item, dict):
             continue
+        record = dict(item)
+        if not isinstance(record.get("detail"), dict):
+            record["detail"] = {}
+        cleaned_records.append(record)
 
-        detail_records = detail_payload.get("records", [])
-        if not isinstance(detail_records, list):
-            continue
-
-        detail_map = {
-            _history_record_key(item): item
-            for item in detail_records
-            if isinstance(item, dict)
-        }
-
-        if batch_index == 0:
-            records = [dict(item) for item in detail_records if isinstance(item, dict)]
-            continue
-
-        for record in records:
-            matched = detail_map.get(_history_record_key(record))
-            if not matched:
-                continue
-            incoming_detail = matched.get("detail")
-            if isinstance(incoming_detail, dict):
-                existing_detail = record.get("detail")
-                if not isinstance(existing_detail, dict):
-                    existing_detail = {}
-                existing_detail.update(incoming_detail)
-                record["detail"] = existing_detail
-            if matched.get("source_url"):
-                record["source_url"] = matched["source_url"]
-
-    return records
+    return cleaned_records
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -809,7 +779,7 @@ def to_excel_bytes(df):
 # 8. 主畫面
 # =========================================================
 st.title("🏛️ 政府採購網標案搜尋與匯出系統")
-st.caption("標案欄位由 OpenFun API columns[] 分批取得；未使用 API Token 時每批最多 3 個欄位。")
+st.caption("標案完整明細由 OpenFun API /api/tender 取得，再依公告類型擷取可用欄位。")
 
 db_info = get_db_info()
 if db_info:
