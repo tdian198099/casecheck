@@ -4,8 +4,9 @@ import pandas as pd
 from datetime import datetime, timedelta
 from io import BytesIO
 import time
+import re
 
-st.set_page_config(page_title="政府採購標案搜尋系統", page_icon="🏛️", layout="wide")
+st.set_page_config(page_title="聿得標案快找系統", page_icon="🏛️", layout="wide")
 
 # ==========================================
 # 1. 登入驗證（支援直接按 Enter 送出）
@@ -52,7 +53,6 @@ def get_db_info():
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tender_detail(unit_id: str, job_number: str, target_date_raw: str = "", target_type: str = "") -> dict:
-    """呼叫單筆標案 API，精準匹配該次公告日期與類型，避免抓到第1次招標的舊資料"""
     if not unit_id or not job_number:
         return {}
     url = f"https://pcc-api.openfun.app/api/tender?unit_id={requests.utils.quote(unit_id)}&job_number={requests.utils.quote(job_number)}"
@@ -65,14 +65,12 @@ def fetch_tender_detail(unit_id: str, job_number: str, target_date_raw: str = ""
                     return data["detail"]
                 records = data.get("records", [])
                 if records and isinstance(records, list):
-                    # 1. 優先尋找與列表相同公告日期 + 相同公告類型的那一筆
                     for rec in reversed(records):
                         r_date = str(rec.get("date", ""))
                         r_type = rec.get("brief", {}).get("type", "")
                         if target_date_raw and r_date == target_date_raw:
                             if not target_type or target_type == r_type:
                                 return rec.get("detail", {})
-                    # 2. 若無完全一致，取陣列最後一筆（通常為最新一次公告）
                     last_rec = records[-1]
                     if isinstance(last_rec, dict):
                         return last_rec.get("detail", {})
@@ -81,7 +79,6 @@ def fetch_tender_detail(unit_id: str, job_number: str, target_date_raw: str = ""
     return {}
 
 def extract_detail_fields(detail: dict) -> dict:
-    """精準對應公告內的「預算金額」、「截止投標」、「開標時間」與聯絡資訊"""
     contact_name = ""
     contact_phone = ""
     contact_email = ""
@@ -96,16 +93,13 @@ def extract_detail_fields(detail: dict) -> dict:
         if not isinstance(v, str) or not v.strip():
             continue
         val = v.strip()
-        # 取得冒號後的實際欄位名稱，例如 "採購資料:預算金額" -> "預算金額"
         field_name = k.split(":")[-1].strip()
 
-        # 精準匹配預算金額（排除「預算金額是否公開」等干擾欄位）
         if field_name == "預算金額":
             budget = val
         elif field_name in ["採購金額", "決標金額"] and not fallback_budget:
             fallback_budget = f"{field_name}：{val}"
 
-        # 精準匹配截止投標與開標時間
         if field_name == "截止投標":
             deadline = val
         elif "截止投標" in field_name and "是否" not in field_name and not deadline:
@@ -116,7 +110,6 @@ def extract_detail_fields(detail: dict) -> dict:
         elif "開標時間" in field_name and "是否" not in field_name and not open_time:
             open_time = val
 
-        # 聯絡資訊
         if field_name in ["聯絡人", "承辦人"] and not contact_name:
             contact_name = val
         elif field_name in ["聯絡電話", "電話"] and not contact_phone:
@@ -129,14 +122,7 @@ def extract_detail_fields(detail: dict) -> dict:
         if k == "url" and not pcc_url:
             pcc_url = val
 
-    contact_parts = []
-    if contact_name:
-        contact_parts.append(contact_name)
-    if contact_phone:
-        contact_parts.append(contact_phone)
-    if contact_email:
-        contact_parts.append(contact_email)
-
+    contact_parts = [p for p in [contact_name, contact_phone, contact_email] if p]
     final_budget = budget if budget else (fallback_budget if fallback_budget else "未公開 / 詳見公告")
 
     return {
@@ -148,40 +134,83 @@ def extract_detail_fields(detail: dict) -> dict:
         "採購網連結": pcc_url
     }
 
-def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: datetime, end_date: datetime, max_pages: int = 25):
+def is_subsequence(needle: str, haystack: str) -> bool:
+    """檢查 needle 的字元是否依序出現在 haystack 中（支援跳字模糊比對）"""
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+def fuzzy_match_title(keyword: str, title: str, fuzzy: bool) -> bool:
+    """依是否啟用模糊搜尋判斷標案名稱是否符合"""
+    kw = keyword.strip().lower()
+    if not kw:
+        return True
+    t = title.lower()
+    if not fuzzy:
+        return kw in t
+
+    # 模糊搜尋：先依空白或常見分隔符拆詞；若只有單一詞彙且未直接包含，改以子序列比對
+    tokens = [tok for tok in re.split(r"[\s,、/／+＋]+", kw) if tok]
+    if len(tokens) > 1:
+        return all((tok in t) or is_subsequence(tok, t) for tok in tokens)
+
+    single = tokens[0]
+    return (single in t) or is_subsequence(single, t)
+
+def fetch_by_query_term(term: str, start_int: int, end_int: int, max_pages: int):
+    """針對單一查詢詞向 /api/searchbytitle 抓資料並篩選日期"""
+    matched = []
+    hit_limit = False
+    page = 1
+    while page <= max_pages:
+        url = f"https://pcc-api.openfun.app/api/searchbytitle?query={requests.utils.quote(term)}&page={page}"
+        resp = requests.get(url, headers=HEADERS, timeout=15)
+        if resp.status_code != 200:
+            break
+        data = resp.json()
+        records = data.get("records", [])
+        if not records:
+            break
+
+        for rec in records:
+            rec_date_str = str(rec.get("date", ""))
+            if rec_date_str.isdigit():
+                rec_date = int(rec_date_str)
+                if start_int <= rec_date <= end_int:
+                    matched.append(rec)
+            else:
+                matched.append(rec)
+
+        total_pages = data.get("total_pages", 1)
+        if page >= total_pages:
+            break
+        if page == max_pages and total_pages > max_pages:
+            hit_limit = True
+        page += 1
+        time.sleep(0.25)
+    return matched, hit_limit
+
+def search_tenders(
+    keyword: str,
+    fuzzy: bool,
+    job_no: str,
+    tender_type: str,
+    start_date: datetime,
+    end_date: datetime,
+    max_pages: int = 25
+):
     raw_records = []
     hit_page_limit = False
     start_int = int(start_date.strftime("%Y%m%d"))
     end_int = int(end_date.strftime("%Y%m%d"))
 
     if keyword.strip():
-        page = 1
-        while page <= max_pages:
-            url = f"https://pcc-api.openfun.app/api/searchbytitle?query={requests.utils.quote(keyword.strip())}&page={page}"
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            if resp.status_code != 200:
-                break
-            data = resp.json()
-            records = data.get("records", [])
-            if not records:
-                break
-
-            for rec in records:
-                rec_date_str = str(rec.get("date", ""))
-                if rec_date_str.isdigit():
-                    rec_date = int(rec_date_str)
-                    if start_int <= rec_date <= end_int:
-                        raw_records.append(rec)
-                else:
-                    raw_records.append(rec)
-
-            total_pages = data.get("total_pages", 1)
-            if page >= total_pages:
-                break
-            if page == max_pages and total_pages > max_pages:
-                hit_page_limit = True
-            page += 1
-            time.sleep(0.25)
+        if fuzzy:
+            # 模糊搜尋：若有空白分隔多詞，挑最長詞彙先向 API 抓候選，再做本地模糊篩選；若無空白則直接搜原詞
+            tokens = [tok for tok in re.split(r"[\s,、/／+＋]+", keyword.strip()) if tok]
+            primary_term = max(tokens, key=len) if tokens else keyword.strip()
+            raw_records, hit_page_limit = fetch_by_query_term(primary_term, start_int, end_int, max_pages)
+        else:
+            raw_records, hit_page_limit = fetch_by_query_term(keyword.strip(), start_int, end_int, max_pages)
     else:
         delta = (end_date - start_date).days
         if delta > 21:
@@ -212,6 +241,10 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
         r_unit_name = str(rec.get("unit_name", "")).strip()
         r_date_raw = str(rec.get("date", "")).strip()
         r_date_fmt = f"{r_date_raw[:4]}-{r_date_raw[4:6]}-{r_date_raw[6:]}" if len(r_date_raw) == 8 else r_date_raw
+
+        # 關鍵字比對（支援模糊搜尋）
+        if keyword.strip() and not fuzzy_match_title(keyword, r_title, fuzzy):
+            continue
 
         extra = extract_detail_fields(detail)
         combined_job_no = r_job_no or extra["detail_job_no"]
@@ -253,7 +286,6 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
     return pd.DataFrame(parsed_rows), len(raw_records), hit_page_limit
 
 def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
-    """針對指定列呼叫 /api/tender 補齊該次公告的聯絡資訊、預算、投標期限與開標時間"""
     updated = df.copy()
     total = len(indices)
     progress = st.progress(0, text="正在補抓單筆標案明細...")
@@ -272,7 +304,6 @@ def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
             updated.at[idx, "預算"] = extra["預算"]
             updated.at[idx, "投標期限"] = extra["投標期限"]
             updated.at[idx, "開標時間"] = extra["開標時間"]
-            # 僅當取回的新連結為有效網址時才更新，避免覆蓋原本正確的連結
             if extra["採購網連結"].startswith("http"):
                 updated.at[idx, "公告連結"] = extra["採購網連結"]
         progress.progress(i / total, text=f"正在補抓單筆標案明細（{i}/{total}）...")
@@ -302,7 +333,8 @@ if db_info:
 with st.form("search_form"):
     col1, col2, col3 = st.columns([2, 1.5, 1.5])
     with col1:
-        kw_input = st.text_input("標案名稱關鍵字（部分字串）", placeholder="例如：資訊系統、清潔、工程...")
+        kw_input = st.text_input("標案名稱關鍵字", placeholder="例如：資訊系統、清潔；模糊搜尋可輸入「資訊 維護」")
+        fuzzy_enabled = st.checkbox("🔍 啟用模糊搜尋（支援多詞拆解與跳字比對）", value=False)
     with col2:
         job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：115A001")
     with col3:
@@ -327,7 +359,7 @@ if submitted:
     else:
         with st.spinner("正在向政府採購資料庫抓取資料，請稍候..."):
             df_result, raw_count, hit_limit = search_tenders(
-                kw_input, job_input, type_input, start_d, end_d, max_pages=int(max_pages)
+                kw_input, fuzzy_enabled, job_input, type_input, start_d, end_d, max_pages=int(max_pages)
             )
             st.session_state["search_df"] = df_result
             st.session_state["search_meta"] = (raw_count, hit_limit)
@@ -342,7 +374,7 @@ if "search_df" in st.session_state:
         st.warning("⚠️ 該關鍵字總頁數超過目前設定的「最大翻頁數」，若仍漏件可調高翻頁數或縮小日期區間。")
 
     if df.empty:
-        st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 先選「全部」類型測試 3) 確認上方「最新公告日期」是否已包含目標日期。")
+        st.info("查無符合條件的標案。建議：1) 勾選「模糊搜尋」或改用空白分詞 2) 放寬日期區間 3) 先選「全部」類型測試。")
     else:
         col_btn1, col_btn2, _, _ = st.columns([1, 1.2, 2.3, 3.5])
         if col_btn1.button("✅ 全選"):
