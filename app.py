@@ -779,15 +779,13 @@ def enrich_rows_with_detail(df, indices, clear_cache_for_targets=False):
             latest_status = get_latest_status(history, clean_text(updated.at[index, "原始類型"]))
             updated.at[index, "類型"] = latest_status
             for field, empty in (
-                ("聯絡人", "未提供"),
-                ("聯絡電話", "未提供"),
                 ("聯絡資訊", EMPTY_CONTACT),
                 ("預算", EMPTY_BUDGET),
                 ("投標期限", EMPTY_DEADLINE),
                 ("開標時間", EMPTY_OPEN_TIME),
             ):
-                if merged.get(field) != empty:
-                    updated.at[index, field] = merged[field]
+        if merged.get(field) != empty:
+            updated.at[index, field] = merged[field]
             url = merged.get("採購網連結", "")
             if url:
                 updated.at[index, "公告連結"] = url
@@ -1021,7 +1019,7 @@ if "search_df" in st.session_state:
         # 列表中不包含「抓取狀態」欄位
         preferred_columns = [
             "選取", "案名", "招標機關", "標案案號", "類型", "預算",
-            "投標期限", "開標時間", "公告時間", "聯絡人", "聯絡電話", "聯絡資訊", "公告連結",
+            "投標期限", "開標時間", "公告時間", "聯絡資訊", "公告連結",
         ]
         display_columns = [c for c in preferred_columns if c in df.columns]
         display_df = df[display_columns].copy()
