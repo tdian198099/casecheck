@@ -93,3 +93,1017 @@ def clean_text(value):
     text = " ".join(str(value).split()).strip()
     return "" if text.lower() in {"none", "null", "nan"} else text
 
+
+def get_record_type(record):
+    brief = record.get("brief") or {}
+    if not isinstance(brief, dict):
+        brief = {}
+    return clean_text(brief.get("type") or record.get("type"))
+
+
+def get_record_title(record):
+    brief = record.get("brief") or {}
+    if not isinstance(brief, dict):
+        brief = {}
+    return clean_text(brief.get("title") or record.get("title"))
+
+
+def get_record_date(record):
+    value = clean_text(record.get("date"))
+    # API 通常使用 YYYYMMDD；若為其他格式，仍保留原值供排序。
+    return value
+
+
+def record_matches_date(record, start_int, end_int):
+    """判斷公告日期是否落在查詢區間內。API 日期通常為 YYYYMMDD。"""
+    value = get_record_date(record)
+    digits = "".join(ch for ch in value if ch.isdigit())
+
+    # 只取日期前 8 碼，避免未來 API 若附帶時間時影響日期比較。
+    if len(digits) < 8:
+        return False
+
+    try:
+        record_date_int = int(digits[:8])
+        # 驗證日期本身有效，避免像 20261340 這類資料被誤判。
+        datetime.strptime(digits[:8], "%Y%m%d")
+    except (TypeError, ValueError):
+        return False
+
+    return int(start_int) <= record_date_int <= int(end_int)
+
+
+def date_sort_key(record):
+    value = get_record_date(record)
+    digits = "".join(ch for ch in value if ch.isdigit())
+    return digits or value
+
+
+def sort_records_newest_first(records):
+    """排序不依賴 API 回傳順序；同日資料保留 API 原始相對順序。"""
+    return sorted(
+        records,
+        key=lambda item: date_sort_key(item),
+        reverse=True,
+    )
+
+
+def is_no_award_type(record_type):
+    text = clean_text(record_type)
+    return "無法決標" in text or "未能決標" in text
+
+
+def is_award_type(record_type):
+    text = clean_text(record_type)
+    return ("決標" in text or "決標公告" in text) and not is_no_award_type(text)
+
+
+def is_tender_stage_type(record_type):
+    """
+    公開招標流程：
+    - 招標公告納入
+    - 更正招標公告納入
+    - 更正決標、決標公告、無法決標不當作招標公告
+    """
+    text = clean_text(record_type)
+    if not text:
+        return False
+    if is_no_award_type(text) or is_award_type(text):
+        return False
+    return "招標" in text or "更正" in text
+
+
+def is_contact_key(key):
+    k = clean_text(key).lower().replace(" ", "")
+    return any(word.lower().replace(" ", "") in k for word in CONTACT_KEYWORDS)
+
+
+def is_budget_key(key):
+    k = clean_text(key)
+    # 不把決標金額、底價、採購金額當成「預算」。
+    return any(word in k for word in BUDGET_KEYWORDS) and not any(
+        word in k for word in ("決標", "底價", "是否", "級距代碼")
+    )
+
+
+def is_deadline_key(key):
+    k = clean_text(key)
+    return any(word in k for word in DEADLINE_KEYWORDS) and not any(
+        word in k for word in ("是否", "已截止", "是否截止")
+    )
+
+
+def is_open_time_key(key):
+    k = clean_text(key)
+    return any(word in k for word in OPEN_TIME_KEYWORDS) and "是否" not in k
+
+
+def flatten_detail(obj, prefix="", output=None):
+    """遞迴攤平 detail，保留完整欄位路徑。"""
+    if output is None:
+        output = {}
+
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            new_key = f"{prefix}:{key}" if prefix else str(key)
+            if isinstance(value, (dict, list)):
+                flatten_detail(value, new_key, output)
+            else:
+                text = clean_text(value)
+                if text:
+                    output[new_key] = text
+
+    elif isinstance(obj, list):
+        for index, value in enumerate(obj):
+            new_key = f"{prefix}[{index}]" if prefix else f"[{index}]"
+            if isinstance(value, (dict, list)):
+                flatten_detail(value, new_key, output)
+            else:
+                text = clean_text(value)
+                if text:
+                    output[new_key] = text
+
+    return output
+
+
+def last_key(full_key):
+    return full_key.split(":")[-1].split("[")[0].strip()
+
+
+def first_matching_value(flat, predicate):
+    """依 detail 原始欄位順序取第一個符合的值。"""
+    for full_key, value in flat.items():
+        if predicate(last_key(full_key)):
+            return value
+    return ""
+
+
+def extract_detail_fields(detail):
+    """
+    從單筆公告 detail 擷取欄位。
+    預算只接受明確的預算欄位，不以決標金額或底價代替。
+    """
+    if not isinstance(detail, dict):
+        detail = {}
+
+    flat = flatten_detail(detail)
+
+    contacts = []
+    for full_key, value in flat.items():
+        key = last_key(full_key)
+        if is_contact_key(key):
+            # 排除「是否提供電話」等狀態欄位。
+            if "是否" in key:
+                continue
+            item = f"{key}: {value}"
+            if item not in contacts:
+                contacts.append(item)
+
+    budget = first_matching_value(flat, is_budget_key)
+    deadline = first_matching_value(flat, is_deadline_key)
+    open_time = first_matching_value(flat, is_open_time_key)
+    job_number = first_matching_value(
+        flat,
+        lambda key: any(word in key for word in JOB_NUMBER_KEYWORDS),
+    )
+
+    return {
+        "聯絡資訊": " | ".join(contacts) if contacts else EMPTY_CONTACT,
+        "預算": budget if budget else EMPTY_BUDGET,
+        "投標期限": deadline if deadline else EMPTY_DEADLINE,
+        "開標時間": open_time if open_time else EMPTY_OPEN_TIME,
+        "detail_job_no": job_number,
+        "flat": flat,
+    }
+
+
+# =========================================================
+# 3. API 呼叫與快取
+# =========================================================
+def request_json(url, params=None, timeout=REQUEST_TIMEOUT):
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        return payload if isinstance(payload, (dict, list)) else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_db_info():
+    payload = request_json(f"{API_BASE}/getinfo", timeout=10)
+    return payload if isinstance(payload, dict) else None
+
+
+# OpenFun API 未帶 columns[] 時，records 通常只有公告摘要，detail 不會完整提供。
+# 未使用 API Token 時，每次最多指定 3 個 columns，因此分批索取。
+TENDER_DETAIL_COLUMN_BATCHES = [
+    [
+        "機關資料:聯絡人",
+        "機關資料:聯絡電話",
+        "機關資料:傳真號碼",
+    ],
+    [
+        "機關資料:電子郵件信箱",
+        "採購資料:預算金額",
+        "領投開標:截止投標",
+    ],
+    [
+        "領投開標:開標時間",
+    ],
+]
+
+
+def _history_record_key(record):
+    brief = record.get("brief") or {}
+    if not isinstance(brief, dict):
+        brief = {}
+    return (
+        clean_text(record.get("date")),
+        clean_text(record.get("filename")),
+        clean_text(record.get("job_number")),
+        clean_text(brief.get("type")),
+        clean_text(brief.get("title")),
+    )
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_tender_records(unit_id, job_number):
+    """取得標案完整歷程，並用 columns[] 分批要求欄位明細。"""
+    unit_id = clean_text(unit_id)
+    job_number = clean_text(job_number)
+    if not unit_id or not job_number:
+        return []
+
+    endpoint = f"{API_BASE}/tender"
+    base_params = [
+        ("unit_id", unit_id),
+        ("job_number", job_number),
+    ]
+
+    records = []
+    # 每批最多 3 欄；第一批同時取得公告歷程，避免額外打一個無 detail 的請求。
+    for batch_index, columns in enumerate(TENDER_DETAIL_COLUMN_BATCHES):
+        params = list(base_params)
+        params.extend(("columns[]", column) for column in columns)
+        detail_payload = request_json(endpoint, params=params)
+        if not isinstance(detail_payload, dict):
+            continue
+
+        detail_records = detail_payload.get("records", [])
+        if not isinstance(detail_records, list):
+            continue
+
+        detail_map = {
+            _history_record_key(item): item
+            for item in detail_records
+            if isinstance(item, dict)
+        }
+
+        if batch_index == 0:
+            records = [dict(item) for item in detail_records if isinstance(item, dict)]
+            continue
+
+        for record in records:
+            matched = detail_map.get(_history_record_key(record))
+            if not matched:
+                continue
+            incoming_detail = matched.get("detail")
+            if isinstance(incoming_detail, dict):
+                existing_detail = record.get("detail")
+                if not isinstance(existing_detail, dict):
+                    existing_detail = {}
+                existing_detail.update(incoming_detail)
+                record["detail"] = existing_detail
+            if matched.get("source_url"):
+                record["source_url"] = matched["source_url"]
+
+    return records
+
+
+def fetch_search_page(endpoint, params):
+    payload = request_json(f"{API_BASE}/{endpoint}", params=params)
+    if isinstance(payload, dict):
+        records = payload.get("records", [])
+        if isinstance(records, list):
+            return records, payload
+    return [], payload if isinstance(payload, dict) else {}
+
+
+# =========================================================
+# 4. 公告歷程判斷與欄位合併
+# =========================================================
+def latest_record(records):
+    ordered = sort_records_newest_first(records)
+    return ordered[0] if ordered else None
+
+
+def get_latest_status(records, fallback_type=""):
+    """
+    以整個標案最新公告判斷狀態。
+    最新公告為無法決標時，類型顯示「無法決標」。
+    """
+    latest = latest_record(records)
+    if not latest:
+        return clean_text(fallback_type)
+
+    latest_type = get_record_type(latest)
+    if is_no_award_type(latest_type):
+        return "無法決標"
+
+    return latest_type or clean_text(fallback_type)
+
+
+def choose_tender_records(records):
+    """
+    只用招標流程公告提供聯絡資訊、預算、期限與開標時間。
+    更正招標公告依日期新到舊優先；決標公告不覆蓋招標欄位。
+    """
+    return [
+        record
+        for record in sort_records_newest_first(records)
+        if is_tender_stage_type(get_record_type(record))
+    ]
+
+
+
+def get_record_source_url(record):
+    """取得 OpenFun API 提供的政府採購網原始公告網址。"""
+    detail = record.get("detail")
+    candidates = [record.get("source_url")]
+    if isinstance(detail, dict):
+        candidates.append(detail.get("source_url"))
+    for value in candidates:
+        url = clean_text(value)
+        if url.startswith("https://web.pcc.gov.tw/"):
+            return url
+    return ""
+
+
+def merge_tender_fields(records):
+    """
+    欄位優先順序：
+    1. 最新招標/更正招標公告
+    2. 較早的招標/更正招標公告（只補缺漏）
+    決標金額不會拿來填入預算欄位。
+    """
+    candidates = choose_tender_records(records)
+
+    merged = {
+        "聯絡資訊": EMPTY_CONTACT,
+        "預算": EMPTY_BUDGET,
+        "投標期限": EMPTY_DEADLINE,
+        "開標時間": EMPTY_OPEN_TIME,
+        "採購網連結": "",
+    }
+
+    for record in candidates:
+        detail = record.get("detail")
+        fields = extract_detail_fields(detail if isinstance(detail, dict) else {})
+
+        for field in ("聯絡資訊", "預算", "投標期限", "開標時間"):
+            empty_value = {
+                "聯絡資訊": EMPTY_CONTACT,
+                "預算": EMPTY_BUDGET,
+                "投標期限": EMPTY_DEADLINE,
+                "開標時間": EMPTY_OPEN_TIME,
+            }[field]
+
+            if merged[field] == empty_value and fields[field] != empty_value:
+                merged[field] = fields[field]
+
+        # 保存 API 提供的政府採購網原始公告網址。
+        source_url = get_record_source_url(record)
+        if source_url.startswith("http") and not merged["採購網連結"]:
+            merged["採購網連結"] = source_url
+
+        if all(
+            merged[field] != empty
+            for field, empty in (
+                ("聯絡資訊", EMPTY_CONTACT),
+                ("預算", EMPTY_BUDGET),
+                ("投標期限", EMPTY_DEADLINE),
+                ("開標時間", EMPTY_OPEN_TIME),
+            )
+        ):
+            break
+
+    return merged
+
+
+def build_viewer_url(record, unit_id, job_number):
+    """建立標案檢視頁連結，盡可能附上公告日期及檔名參數。"""
+    params = {
+        "unit_id": clean_text(unit_id),
+        "job_number": clean_text(job_number),
+    }
+
+    record_date = get_record_date(record)
+    if record_date:
+        params["date"] = record_date
+
+    filename = clean_text(record.get("filename"))
+    if filename:
+        params["filename"] = filename
+
+    return f"{VIEWER_BASE}?{urlencode(params)}"
+
+
+def build_enriched_row(record, history):
+    brief = record.get("brief") or {}
+    if not isinstance(brief, dict):
+        brief = {}
+
+    unit_id = clean_text(record.get("unit_id"))
+    job_number = clean_text(record.get("job_number"))
+    if not job_number:
+        detail = record.get("detail") or {}
+        if isinstance(detail, dict):
+            job_number = extract_detail_fields(detail)["detail_job_no"]
+
+    merged = merge_tender_fields(history)
+    status = get_latest_status(history, get_record_type(record))
+
+    record_date = get_record_date(record)
+    date_display = (
+        f"{record_date[:4]}-{record_date[4:6]}-{record_date[6:8]}"
+        if len(record_date) == 8 and record_date.isdigit()
+        else record_date
+    )
+
+    source_url = merged.get("採購網連結", "")
+    if not source_url.startswith("http"):
+        source_url = build_viewer_url(record, unit_id, job_number)
+
+    return {
+        "選取": False,
+        "案名": clean_text(brief.get("title") or record.get("title")),
+        "標案案號": job_number,
+        "招標機關": clean_text(record.get("unit_name")),
+        "機關代碼": unit_id,
+        "原始日期": record_date,
+        "原始類型": get_record_type(record),
+        "類型": status,
+        "聯絡資訊": merged["聯絡資訊"],
+        "預算": merged["預算"],
+        "公告時間": date_display,
+        "投標期限": merged["投標期限"],
+        "開標時間": merged["開標時間"],
+        "公告連結": source_url,
+    }
+
+
+def matches_tender_type(record_type, tender_type):
+    if tender_type == "全部":
+        return True
+    if tender_type == "招標公告":
+        return is_tender_stage_type(record_type)
+    if tender_type == "無法決標":
+        return is_no_award_type(record_type)
+    if tender_type == "決標公告":
+        return is_award_type(record_type)
+    return tender_type in clean_text(record_type)
+
+
+def search_tenders(
+    keyword,
+    job_no,
+    tender_type,
+    start_date,
+    end_date,
+    max_pages=25,
+):
+    raw_records = []
+    hit_page_limit = False
+
+    start_int = int(start_date.strftime("%Y%m%d"))
+    end_int = int(end_date.strftime("%Y%m%d"))
+
+    keyword = clean_text(keyword)
+    job_no = clean_text(job_no).lower()
+
+    if keyword:
+        page = 1
+        total_pages = 1
+
+        while page <= int(max_pages):
+            records, payload = fetch_search_page(
+                "searchbytitle",
+                {"query": keyword, "page": page},
+            )
+
+            if not records:
+                break
+
+            raw_records.extend(
+                record for record in records
+                if record_matches_date(record, start_int, end_int)
+            )
+
+            try:
+                total_pages = int(payload.get("total_pages", 1))
+            except (TypeError, ValueError):
+                total_pages = 1
+
+            if page >= total_pages:
+                break
+
+            if page == int(max_pages) and total_pages > int(max_pages):
+                hit_page_limit = True
+                break
+
+            page += 1
+            time.sleep(REQUEST_PAUSE_SECONDS)
+
+    else:
+        actual_start = start_date
+        if (end_date - start_date).days > 21:
+            st.warning(
+                "⚠️ 未輸入標案名稱關鍵字時，單次最多查詢 21 天，"
+                "已自動從結束日往前推算 21 天。"
+            )
+            actual_start = end_date - timedelta(days=21)
+
+        current = actual_start
+        while current <= end_date:
+            records, _ = fetch_search_page(
+                "listbydate",
+                {"date": current.strftime("%Y%m%d")},
+            )
+            raw_records.extend(records)
+            current += timedelta(days=1)
+            time.sleep(REQUEST_PAUSE_SECONDS)
+
+    # 先依機關代碼 + 案號分組，避免同一標案多筆公告重複顯示。
+    grouped = {}
+    history_cache = {}
+
+    for record in raw_records:
+        if not isinstance(record, dict):
+            continue
+
+        unit_id = clean_text(record.get("unit_id"))
+        brief = record.get("brief") or {}
+        if not isinstance(brief, dict):
+            brief = {}
+
+        detail = record.get("detail") or {}
+        if not isinstance(detail, dict):
+            detail = {}
+
+        job_number = clean_text(record.get("job_number"))
+        if not job_number:
+            job_number = extract_detail_fields(detail)["detail_job_no"]
+
+        if not unit_id or not job_number:
+            # 缺少識別碼時，仍可在「全部」或直接類型查詢中顯示單筆公告。
+            if job_no and job_no not in job_number.lower():
+                continue
+            if not matches_tender_type(get_record_type(record), tender_type):
+                continue
+            history = [record]
+            row = build_enriched_row(record, history)
+            key = (unit_id, job_number, get_record_date(record), get_record_type(record))
+            grouped[key] = row
+            continue
+
+        if job_no and job_no not in job_number.lower():
+            continue
+
+        key = (unit_id, job_number)
+        if key not in history_cache:
+            history_cache[key] = fetch_tender_records(unit_id, job_number)
+            time.sleep(REQUEST_PAUSE_SECONDS)
+
+        history = history_cache[key] or [record]
+        ordered_history = sort_records_newest_first(history)
+        latest = latest_record(ordered_history)
+        latest_type = get_record_type(latest) if latest else get_record_type(record)
+
+        # 公告日期範圍以「搜尋到的公告」為準；一個標案只顯示一列。
+        in_range_records = [
+            item for item in history
+            if record_matches_date(item, start_int, end_int)
+        ]
+        if not in_range_records:
+            in_range_records = [
+                item for item in raw_records
+                if clean_text(item.get("unit_id")) == unit_id
+                and clean_text(item.get("job_number")) == job_number
+                and record_matches_date(item, start_int, end_int)
+            ]
+        if not in_range_records:
+            continue
+
+        # 選擇日期範圍內最新的公告作為該列公告時間/連結代表。
+        representative = sort_records_newest_first(in_range_records)[0]
+
+        if tender_type == "招標公告":
+            # 有任何公開招標流程公告即可納入；但排除只有更正決標的歷程。
+            if not any(
+                is_tender_stage_type(get_record_type(item))
+                for item in history
+            ):
+                continue
+        elif tender_type == "無法決標":
+            if not is_no_award_type(latest_type):
+                continue
+        elif tender_type == "決標公告":
+            if not is_award_type(latest_type):
+                continue
+        elif tender_type != "全部":
+            if not any(
+                matches_tender_type(get_record_type(item), tender_type)
+                for item in in_range_records
+            ):
+                continue
+
+        # 同一標案在日期範圍內若最新狀態為無法決標，類型顯示無法決標。
+        row = build_enriched_row(representative, history)
+        grouped[key] = row
+
+    rows = list(grouped.values())
+    rows.sort(
+        key=lambda row: (
+            clean_text(row.get("原始日期")),
+            clean_text(row.get("標案案號")),
+        ),
+        reverse=True,
+    )
+
+    return pd.DataFrame(rows), len(raw_records), hit_page_limit
+
+
+# =========================================================
+# 6. 補抓明細
+# =========================================================
+def enrich_rows_with_detail(df, indices):
+    updated = df.copy()
+    indices = list(indices)
+    total = len(indices)
+
+    if total == 0:
+        return updated
+
+    progress = st.progress(0, text="正在補抓單筆標案明細...")
+
+    for count, index in enumerate(indices, start=1):
+        row = updated.loc[index]
+        unit_id = clean_text(row.get("機關代碼"))
+        job_number = clean_text(row.get("標案案號"))
+
+        history = fetch_tender_records(unit_id, job_number)
+        if history:
+            merged = merge_tender_fields(history)
+            latest_status = get_latest_status(
+                history,
+                clean_text(row.get("原始類型")),
+            )
+
+            updated.at[index, "聯絡資訊"] = merged["聯絡資訊"]
+            updated.at[index, "預算"] = merged["預算"]
+            updated.at[index, "投標期限"] = merged["投標期限"]
+            updated.at[index, "開標時間"] = merged["開標時間"]
+            updated.at[index, "類型"] = latest_status
+
+            if merged.get("採購網連結", "").startswith("http"):
+                updated.at[index, "公告連結"] = merged["採購網連結"]
+
+        progress.progress(
+            count / total,
+            text=f"正在補抓單筆標案明細（{count}/{total}）...",
+        )
+        time.sleep(REQUEST_PAUSE_SECONDS)
+
+    progress.empty()
+    return updated
+
+
+# =========================================================
+# 7. Excel 匯出
+# =========================================================
+def to_excel_bytes(df):
+    output = BytesIO()
+    export_df = df.drop(
+        columns=["選取", "機關代碼", "原始日期", "原始類型"],
+        errors="ignore",
+    )
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        export_df.to_excel(
+            writer,
+            index=False,
+            sheet_name="標案清單",
+        )
+
+        worksheet = writer.sheets["標案清單"]
+        worksheet.freeze_panes = "A2"
+        worksheet.auto_filter.ref = worksheet.dimensions
+
+        for column_cells in worksheet.columns:
+            max_length = 0
+            column_letter = column_cells[0].column_letter
+            for cell in column_cells:
+                try:
+                    max_length = max(max_length, len(str(cell.value or "")))
+                except Exception:
+                    pass
+            worksheet.column_dimensions[column_letter].width = min(
+                max(max_length + 2, 12),
+                55,
+            )
+
+    return output.getvalue()
+
+
+# =========================================================
+# 8. 主畫面
+# =========================================================
+st.title("🏛️ 政府採購網標案搜尋與匯出系統")
+st.caption("標案欄位由 OpenFun API columns[] 分批取得；未使用 API Token 時每批最多 3 個欄位。")
+
+db_info = get_db_info()
+if db_info:
+    latest_data = clean_text(db_info.get("最新資料時間"))
+    total_count = db_info.get("公告數", "")
+    try:
+        total_text = f"{int(total_count):,}"
+    except (TypeError, ValueError):
+        total_text = clean_text(total_count)
+
+    st.caption(
+        f"📡 資料來源：pcc-api.openfun.app ｜ "
+        f"資料庫最新公告日期：**{latest_data or '未提供'}** ｜ "
+        f"總收錄筆數：**{total_text or '未提供'}** 筆"
+    )
+
+with st.form("search_form"):
+    col1, col2, col3 = st.columns([2, 1.5, 1.5])
+
+    with col1:
+        keyword_input = st.text_input(
+            "標案名稱關鍵字（部分字串）",
+            placeholder="例如：資訊系統、清潔、工程...",
+        )
+
+    with col2:
+        job_input = st.text_input(
+            "標案案號（部分或完整）",
+            placeholder="例如：NE15711P054",
+        )
+
+    with col3:
+        type_input = st.selectbox(
+            "公告類型",
+            ["全部", "招標公告", "公開徵求", "決標公告", "無法決標"],
+            index=1,
+        )
+
+    col4, col5, col6 = st.columns([1.5, 1.5, 1])
+
+    with col4:
+        start_date = st.date_input(
+            "公告起始日期",
+            value=date.today() - timedelta(days=14),
+        )
+
+    with col5:
+        end_date = st.date_input(
+            "公告結束日期",
+            value=date.today(),
+        )
+
+    with col6:
+        max_pages = st.number_input(
+            "關鍵字最大翻頁數",
+            min_value=5,
+            max_value=100,
+            value=25,
+            step=5,
+        )
+
+    submitted = st.form_submit_button(
+        "🔍 開始搜尋採購網公告",
+        type="primary",
+        use_container_width=True,
+    )
+
+if submitted:
+    if start_date > end_date:
+        st.error("❌ 起始日期不能晚於結束日期！")
+    else:
+        with st.spinner("正在向政府採購資料庫抓取資料，請稍候..."):
+            result_df, raw_count, hit_limit = search_tenders(
+                keyword_input,
+                job_input,
+                type_input,
+                start_date,
+                end_date,
+                max_pages=int(max_pages),
+            )
+
+            st.session_state["search_df"] = result_df
+            st.session_state["search_meta"] = (raw_count, hit_limit)
+
+
+# =========================================================
+# 9. 搜尋結果、補抓、匯出
+# =========================================================
+if "search_df" in st.session_state:
+    df = st.session_state["search_df"]
+    raw_count, hit_limit = st.session_state.get(
+        "search_meta",
+        (0, False),
+    )
+
+    st.divider()
+    st.subheader(
+        f"📋 搜尋結果（符合條件 {len(df)} 筆／初篩公告 {raw_count} 筆）"
+    )
+
+    if hit_limit:
+        st.warning(
+            "⚠️ 關鍵字搜尋結果超過目前設定的最大翻頁數；"
+            "若有漏件，可調高翻頁數或縮小日期區間。"
+        )
+
+    if df.empty:
+        st.info(
+            "查無符合條件的標案。建議放寬日期區間、改選「全部」測試，"
+            "或確認資料庫是否已收錄目標公告。"
+        )
+
+    else:
+        col_all, col_none, _, _ = st.columns([1, 1.2, 2.3, 3.5])
+
+        if col_all.button("✅ 全選"):
+            st.session_state["search_df"]["選取"] = True
+            st.rerun()
+
+        if col_none.button("⬜ 取消全選"):
+            st.session_state["search_df"]["選取"] = False
+            st.rerun()
+
+        hidden_columns = {"機關代碼", "原始日期", "原始類型"}
+        display_columns = [
+            column for column in df.columns
+            if column not in hidden_columns
+        ]
+
+        edited_df = st.data_editor(
+            df[display_columns],
+            column_config={
+                "選取": st.column_config.CheckboxColumn(
+                    "勾選",
+                    default=False,
+                    width="small",
+                ),
+                "公告連結": st.column_config.LinkColumn(
+                    "公告檢視頁",
+                    display_text="🔗 開啟公告頁",
+                    width="small",
+                ),
+                "案名": st.column_config.TextColumn(
+                    "標案名稱",
+                    width="large",
+                ),
+                "聯絡資訊": st.column_config.TextColumn(
+                    "聯絡資訊",
+                    width="large",
+                ),
+            },
+            disabled=[
+                "案名",
+                "標案案號",
+                "招標機關",
+                "類型",
+                "聯絡資訊",
+                "預算",
+                "公告時間",
+                "投標期限",
+                "開標時間",
+                "公告連結",
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        st.session_state["search_df"]["選取"] = edited_df["選取"].values
+        selected_indices = edited_df.index[
+            edited_df["選取"] == True
+        ].tolist()
+
+        action1, action2 = st.columns([2, 2])
+
+        with action1:
+            if selected_indices and st.button(
+                f"🔎 補抓已勾選 {len(selected_indices)} 筆完整明細",
+                use_container_width=True,
+            ):
+                st.session_state["search_df"] = enrich_rows_with_detail(
+                    st.session_state["search_df"],
+                    selected_indices,
+                )
+                st.rerun()
+
+        with action2:
+            top_n = min(len(df), 20)
+            if top_n and st.button(
+                f"⚡ 補抓前 {top_n} 筆完整明細",
+                use_container_width=True,
+            ):
+                st.session_state["search_df"] = enrich_rows_with_detail(
+                    st.session_state["search_df"],
+                    list(range(top_n)),
+                )
+                st.rerun()
+
+        selected_rows = st.session_state["search_df"][
+            st.session_state["search_df"]["選取"] == True
+        ]
+
+        st.markdown(f"目前已勾選 **{len(selected_rows)}** 筆案件。")
+
+        if not selected_rows.empty:
+            excel_data = to_excel_bytes(selected_rows)
+            filename = (
+                f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+            )
+
+            st.download_button(
+                label=(
+                    f"📥 匯出已勾選的 {len(selected_rows)} 筆案件為 Excel (.xlsx)"
+                ),
+                data=excel_data,
+                file_name=filename,
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                type="primary",
+            )
+
+            with st.expander(
+                "🛠️ 除錯檢視：第一筆勾選案件的 /api/tender 原始資料"
+            ):
+                first_row = selected_rows.iloc[0]
+                raw_url = f"{API_BASE}/tender"
+
+                st.caption(
+                    f"API：{raw_url} ｜ "
+                    f"unit_id={first_row.get('機關代碼', '')} ｜ "
+                    f"job_number={first_row.get('標案案號', '')}"
+                )
+
+                payload = request_json(
+                    raw_url,
+                    params={
+                        "unit_id": clean_text(first_row.get("機關代碼")),
+                        "job_number": clean_text(first_row.get("標案案號")),
+                    },
+                )
+
+                if payload is None:
+                    st.error("讀取 API 原始 JSON 失敗。")
+                else:
+                    st.json(payload)
+
+                    records = (
+                        payload.get("records", [])
+                        if isinstance(payload, dict)
+                        else []
+                    )
+
+                    if records:
+                        latest = latest_record(records)
+                        st.markdown("**最新公告 detail 攤平欄位：**")
+                        st.json(
+                            flatten_detail(
+                                latest.get("detail", {})
+                                if isinstance(latest, dict)
+                                else {}
+                            )
+                        )
+
+                        st.markdown("**依本程式判斷的公告歷程：**")
+                        history_table = []
+                        for item in sort_records_newest_first(records):
+                            history_table.append({
+                                "日期": get_record_date(item),
+                                "類型": get_record_type(item),
+                                "案名": get_record_title(item),
+                                "是否招標流程": is_tender_stage_type(
+                                    get_record_type(item)
+                                ),
+                            })
+                        st.dataframe(
+                            pd.DataFrame(history_table),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
