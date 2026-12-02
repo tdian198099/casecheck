@@ -784,7 +784,7 @@ def enrich_rows_with_detail(df, indices, clear_cache_for_targets=False):
                 ("投標期限", EMPTY_DEADLINE),
                 ("開標時間", EMPTY_OPEN_TIME),
             ):
-        if merged.get(field) != empty:
+            if merged.get(field) != empty:
             updated.at[index, field] = merged[field]
             url = merged.get("採購網連結", "")
             if url:
