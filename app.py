@@ -60,6 +60,8 @@ JOB_NUMBER_KEYWORDS = ("標案案號", "採購案號", "案號")
 TOKEN_SEARCH_COLUMNS = [
     "機關資料:聯絡人",
     "機關資料:聯絡電話",
+    "機關資料:傳真號碼",
+    "機關資料:電子郵件信箱",
     "已公告資料:預算金額",
     "投標段:截止投標",
     "開標段:開標時間",
@@ -284,8 +286,14 @@ def extract_detail_fields(detail):
     phone = pick(PHONE_KEYWORDS)
     fax = pick(FAX_KEYWORDS)
     email = pick(EMAIL_KEYWORDS)
+
     contacts = []
-    for label, value in (("聯絡人", person), ("電話", phone), ("傳真", fax), ("電子郵件", email)):
+    for label, value in (
+        ("聯絡人", person),
+        ("電話", phone),
+        ("傳真", fax),
+        ("電子郵件", email),
+    ):
         if value and f"{label}: {value}" not in contacts:
             contacts.append(f"{label}: {value}")
 
@@ -295,8 +303,6 @@ def extract_detail_fields(detail):
     job_number = pick(JOB_NUMBER_KEYWORDS)
 
     return {
-        "聯絡人": person or "未提供",
-        "聯絡電話": phone or "未提供",
         "聯絡資訊": " | ".join(contacts) if contacts else EMPTY_CONTACT,
         "預算": budget or EMPTY_BUDGET,
         "投標期限": deadline or EMPTY_DEADLINE,
@@ -484,8 +490,6 @@ def get_record_source_url(record):
 def merge_tender_fields(records):
     candidates = choose_tender_records(records)
     merged = {
-        "聯絡人": "未提供",
-        "聯絡電話": "未提供",
         "聯絡資訊": EMPTY_CONTACT,
         "預算": EMPTY_BUDGET,
         "投標期限": EMPTY_DEADLINE,
@@ -493,8 +497,6 @@ def merge_tender_fields(records):
         "採購網連結": "",
     }
     empty_values = {
-        "聯絡人": "未提供",
-        "聯絡電話": "未提供",
         "聯絡資訊": EMPTY_CONTACT,
         "預算": EMPTY_BUDGET,
         "投標期限": EMPTY_DEADLINE,
@@ -567,8 +569,6 @@ def build_enriched_row(record, history):
         "原始日期": record_date,
         "原始類型": get_record_type(record),
         "類型": status,
-        "聯絡人": merged["聯絡人"],
-        "聯絡電話": merged["聯絡電話"],
         "聯絡資訊": merged["聯絡資訊"],
         "預算": merged["預算"],
         "公告時間": date_display,
@@ -778,16 +778,16 @@ def enrich_rows_with_detail(df, indices, clear_cache_for_targets=False):
             merged = merge_tender_fields(history)
             latest_status = get_latest_status(history, clean_text(updated.at[index, "原始類型"]))
             updated.at[index, "類型"] = latest_status
-    for field, empty in (
+            for field, empty in (
                 ("聯絡資訊", EMPTY_CONTACT),
                 ("預算", EMPTY_BUDGET),
                 ("投標期限", EMPTY_DEADLINE),
                 ("開標時間", EMPTY_OPEN_TIME),
             ):
-          if merged.get(field) != empty:
-            updated.at[index, field] = merged[field]
+                if merged.get(field) != empty:
+                    updated.at[index, field] = merged[field]
             url = merged.get("採購網連結", "")
-          if url:
+            if url:
                 updated.at[index, "公告連結"] = url
 
             updated.at[index, "完整JSON明細"] = json.dumps(
@@ -1016,7 +1016,6 @@ if "search_df" in st.session_state:
             use_container_width=True,
         )
 
-        # 列表中不包含「抓取狀態」欄位
         preferred_columns = [
             "選取", "案名", "招標機關", "標案案號", "類型", "預算",
             "投標期限", "開標時間", "公告時間", "聯絡資訊", "公告連結",
@@ -1034,8 +1033,6 @@ if "search_df" in st.session_state:
             "投標期限": st.column_config.TextColumn("投標期限", width="medium"),
             "開標時間": st.column_config.TextColumn("開標時間", width="medium"),
             "公告時間": st.column_config.TextColumn("公告日期", width="small"),
-            "聯絡人": st.column_config.TextColumn("聯絡人", width="medium"),
-            "聯絡電話": st.column_config.TextColumn("聯絡電話", width="medium"),
             "聯絡資訊": st.column_config.TextColumn("聯絡資訊", width="large"),
             "公告連結": st.column_config.LinkColumn("原始公告", display_text="開啟公告", width="small"),
         }
