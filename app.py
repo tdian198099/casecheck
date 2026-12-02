@@ -40,6 +40,8 @@ HEADERS = {
     "Accept": "application/json"
 }
 
+TENDER_STAGE_KEYWORDS = ("招標", "更正")
+
 @st.cache_data(ttl=1800)
 def get_db_info():
     try:
@@ -168,11 +170,11 @@ def extract_detail_fields(detail: dict) -> dict:
     }
 
 def matches_tender_type(r_type: str, tender_type: str) -> bool:
-    """選擇「招標公告」時，自動涵蓋各類招標公告與更正公告（如公開招標公告、公開招標更正公告）"""
+    """選擇「招標公告」時自動包含招標公告與更正公告"""
     if tender_type == "全部":
         return True
     if tender_type == "招標公告":
-        return any(kw in r_type for kw in ("招標", "更正"))
+        return any(kw in r_type for kw in TENDER_STAGE_KEYWORDS)
     return tender_type in r_type
 
 def search_tenders(
@@ -256,7 +258,15 @@ def search_tenders(
             if not (match_main or match_extra):
                 continue
 
-        if not matches_tender_type(r_type, tender_type):
+        type_matched = matches_tender_type(r_type, tender_type)
+
+        # 選「招標公告」時，若單筆公告類型本身不是招標/更正，自動檢查該案歷程是否屬招標/更正階段
+        if not type_matched and tender_type == "招標公告" and r_unit_id and combined_job_no:
+            hist_records = fetch_tender_records(r_unit_id, combined_job_no)
+            if any(any(kw in str(h.get("brief", {}).get("type", "")) for kw in TENDER_STAGE_KEYWORDS) for h in hist_records):
+                type_matched = True
+
+        if not type_matched:
             continue
 
         dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, r_type)
@@ -274,7 +284,6 @@ def search_tenders(
             "招標機關": r_unit_name,
             "機關代碼": r_unit_id,
             "原始日期": r_date_raw,
-            "原始類型": r_type,
             "類型": r_type,
             "聯絡資訊": extra["聯絡資訊"],
             "預算": extra["預算"],
@@ -284,7 +293,7 @@ def search_tenders(
             "公告連結": final_url
         })
 
-    return pd.DataFrame(parsed_rows), len(raw_records), hit_limit
+    return pd.DataFrame(parsed_rows), len(raw_records), hit_page_limit
 
 def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
     """針對指定列呼叫 /api/tender 補齊該次公告的聯絡資訊、預算、投標期限與開標時間"""
@@ -301,7 +310,7 @@ def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
         matched_rec = select_matching_record(
             records,
             target_date_raw=str(row.get("原始日期", "")),
-            target_type=str(row.get("原始類型", ""))
+            target_type=str(row.get("類型", ""))
         )
         detail = matched_rec.get("detail", {}) if isinstance(matched_rec, dict) else {}
         if detail:
@@ -320,7 +329,7 @@ def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
 
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
     output = BytesIO()
-    export_df = df.drop(columns=["選取", "機關代碼", "原始日期", "原始類型"], errors="ignore")
+    export_df = df.drop(columns=["選取", "機關代碼", "原始日期"], errors="ignore")
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="標案清單")
     return output.getvalue()
@@ -388,7 +397,7 @@ if "search_df" in st.session_state:
         st.warning("⚠️ 該關鍵字總頁數超過目前設定的「最大翻頁數」，若仍漏件可調高翻頁數或縮小日期區間。")
 
     if df.empty:
-        st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 改選「全部」類型測試 3) 確認上方「最新公告日期」是否已包含目標日期。")
+        st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 改選「全部」測試 3) 確認上方「最新公告日期」是否已包含目標日期。")
     else:
         col_btn1, col_btn2, _, _ = st.columns([1, 1.2, 2.3, 3.5])
         if col_btn1.button("✅ 全選"):
@@ -398,7 +407,7 @@ if "search_df" in st.session_state:
             st.session_state["search_df"]["選取"] = False
             st.rerun()
 
-        hidden_cols = {"機關代碼", "原始日期", "原始類型"}
+        hidden_cols = {"機關代碼", "原始日期"}
         display_cols = [c for c in df.columns if c not in hidden_cols]
         edited_df = st.data_editor(
             df[display_cols],
