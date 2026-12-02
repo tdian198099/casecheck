@@ -1,5 +1,6 @@
+import json
+import os
 import time
-import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -9,9 +10,8 @@ import pandas as pd
 import requests
 import streamlit as st
 
-
 # =========================================================
-# 0. 基本設定
+# 0. 基本設定（依 https://pcc-api.openfun.app/swagger.json）
 # =========================================================
 st.set_page_config(
     page_title="政府採購標案搜尋系統",
@@ -22,7 +22,7 @@ st.set_page_config(
 API_BASE = "https://pcc-api.openfun.app/api"
 VIEWER_BASE = "https://openfunltd.github.io/pcc-viewer/tender.html"
 
-HEADERS = {
+BASE_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -30,16 +30,10 @@ HEADERS = {
     ),
     "Accept": "application/json",
 }
-try:
-    _api_token = str(st.secrets.get("OPENFUN_API_TOKEN", "") or "").strip()
-except Exception:
-    _api_token = ""
-if _api_token:
-    HEADERS["Authorization"] = f"Bearer {_api_token}"
 
 REQUEST_TIMEOUT = 18
 REQUEST_PAUSE_SECONDS = 0.15
-DETAIL_WORKERS = 3
+DETAIL_WORKERS = 4
 API_RETRY_COUNT = 2
 API_RETRY_BACKOFF = 1.2
 
@@ -61,14 +55,67 @@ DEADLINE_KEYWORDS = (
 OPEN_TIME_KEYWORDS = ("開標時間", "開標日期", "開標日時", "開標日期時間")
 JOB_NUMBER_KEYWORDS = ("標案案號", "採購案號", "案號")
 
-# 搜尋 API 的 columns[] 在未帶 Token 時最多 3 個；帶 Token 時最多 30 個。
-# 完整欄位仍以 /api/tender 回傳的公告歷程 detail 為準。
-SEARCH_COLUMNS = [
+# swagger.json 規範：
+# - 未帶 OpenFun Token：columns[] 最多 3 個
+# - 帶 OpenFun Token：columns[] 最多 30 個（重複只算 1 個）
+TOKEN_SEARCH_COLUMNS = [
     "機關資料:聯絡人",
     "機關資料:聯絡電話",
     "已公告資料:預算金額",
+    "投標段:截止投標",
+    "開標段:開標時間",
+    "機關資料:機關名稱",
+    "採購資料:標案名稱",
 ]
+GUEST_SEARCH_COLUMNS = TOKEN_SEARCH_COLUMNS[:3]
 
+
+def clean_text(value):
+    """將 API 欄位轉成乾淨字串；保留數字 0。"""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return ""
+    text = " ".join(str(value).split()).strip()
+    return "" if text.lower() in {"none", "null", "nan"} else text
+
+
+def get_configured_token():
+    """取得 OpenFun Token：優先使用 Session 覆寫，其次 st.secrets，再其次環境變數。"""
+    if "override_openfun_token" in st.session_state:
+        override = clean_text(st.session_state["override_openfun_token"])
+        if override:
+            return override
+    try:
+        secret_token = clean_text(st.secrets.get("OPENFUN_API_TOKEN", ""))
+        if secret_token:
+            return secret_token
+    except Exception:
+        pass
+    return clean_text(os.getenv("OPENFUN_API_TOKEN", ""))
+
+
+def build_headers(token=""):
+    headers = dict(BASE_HEADERS)
+    active_token = clean_text(token) or get_configured_token()
+    if active_token:
+        headers["Authorization"] = f"Bearer {active_token}"
+    return headers
+
+
+def get_active_columns(token=""):
+    """依是否具備 Token 決定搜尋時附加的 columns[]（去重並遵守上限）。"""
+    has_token = bool(clean_text(token) or get_configured_token())
+    candidates = TOKEN_SEARCH_COLUMNS if has_token else GUEST_SEARCH_COLUMNS
+    limit = 30 if has_token else 3
+    unique_cols = []
+    for col in candidates:
+        c = clean_text(col)
+        if c and c not in unique_cols:
+            unique_cols.append(c)
+        if len(unique_cols) >= limit:
+            break
+    return unique_cols
 
 
 # =========================================================
@@ -86,7 +133,6 @@ def check_password():
         submitted = st.form_submit_button("登入", type="primary")
 
         if submitted:
-            # 正式部署請在 Streamlit Secrets 設定 APP_PASSWORD。
             try:
                 correct_password = st.secrets.get("APP_PASSWORD", "1234")
             except Exception:
@@ -103,7 +149,6 @@ def check_password():
 if not check_password():
     st.stop()
 
-# 響應式版面：手機上採單欄卡片，桌面維持寬版內容。
 st.markdown(
     """
     <style>
@@ -126,18 +171,8 @@ st.markdown(
 
 
 # =========================================================
-# 2. 共用工具
+# 2. 共用工具與欄位解析
 # =========================================================
-def clean_text(value):
-    """將 API 欄位轉成乾淨字串；保留數字 0。"""
-    if value is None:
-        return ""
-    if isinstance(value, (dict, list)):
-        return ""
-    text = " ".join(str(value).split()).strip()
-    return "" if text.lower() in {"none", "null", "nan"} else text
-
-
 def get_record_type(record):
     brief = record.get("brief") or {}
     if not isinstance(brief, dict):
@@ -153,27 +188,20 @@ def get_record_title(record):
 
 
 def get_record_date(record):
-    value = clean_text(record.get("date"))
-    # API 通常使用 YYYYMMDD；若為其他格式，仍保留原值供排序。
-    return value
+    return clean_text(record.get("date"))
 
 
 def record_matches_date(record, start_int, end_int):
-    """判斷公告日期是否落在查詢區間內。API 日期通常為 YYYYMMDD。"""
+    """判斷公告日期是否落在查詢區間內（YYYYMMDD）。"""
     value = get_record_date(record)
     digits = "".join(ch for ch in value if ch.isdigit())
-
-    # 只取日期前 8 碼，避免未來 API 若附帶時間時影響日期比較。
     if len(digits) < 8:
         return False
-
     try:
         record_date_int = int(digits[:8])
-        # 驗證日期本身有效，避免像 20261340 這類資料被誤判。
         datetime.strptime(digits[:8], "%Y%m%d")
     except (TypeError, ValueError):
         return False
-
     return int(start_int) <= record_date_int <= int(end_int)
 
 
@@ -184,12 +212,8 @@ def date_sort_key(record):
 
 
 def sort_records_newest_first(records):
-    """排序不依賴 API 回傳順序；同日資料保留 API 原始相對順序。"""
-    return sorted(
-        records,
-        key=lambda item: date_sort_key(item),
-        reverse=True,
-    )
+    """依公告日期由新到舊排序；同日資料保留原始順序。"""
+    return sorted(records, key=date_sort_key, reverse=True)
 
 
 def is_no_award_type(record_type):
@@ -203,12 +227,6 @@ def is_award_type(record_type):
 
 
 def is_tender_stage_type(record_type):
-    """
-    公開招標流程：
-    - 招標公告納入
-    - 更正招標公告納入
-    - 更正決標、決標公告、無法決標不當作招標公告
-    """
     text = clean_text(record_type)
     if not text:
         return False
@@ -217,33 +235,8 @@ def is_tender_stage_type(record_type):
     return any(word in text for word in ("招標", "更正", "徵求"))
 
 
-def is_contact_key(key):
-    k = clean_text(key).lower().replace(" ", "")
-    return any(word.lower().replace(" ", "") in k for word in CONTACT_KEYWORDS)
-
-
-def is_budget_key(key):
-    k = clean_text(key)
-    # 不把決標金額、底價、採購金額當成「預算」。
-    return any(word in k for word in BUDGET_KEYWORDS) and not any(
-        word in k for word in ("決標", "底價", "是否", "級距")
-    )
-
-
-def is_deadline_key(key):
-    k = clean_text(key)
-    return any(word in k for word in DEADLINE_KEYWORDS) and not any(
-        word in k for word in ("是否", "已截止", "是否截止")
-    )
-
-
-def is_open_time_key(key):
-    k = clean_text(key)
-    return any(word in k for word in OPEN_TIME_KEYWORDS) and "是否" not in k
-
-
 def flatten_detail(obj, prefix="", output=None):
-    """遞迴攤平 API detail，保留欄位完整路徑與原始欄位名稱。"""
+    """遞迴攤平 API detail，保留完整路徑與原始欄位名稱。"""
     if output is None:
         output = {}
     if isinstance(obj, dict):
@@ -271,13 +264,6 @@ def last_key(full_key):
     return full_key.split(":")[-1].split("[")[0].strip()
 
 
-def first_matching_value(flat, predicate):
-    for full_key, value in flat.items():
-        if predicate(last_key(full_key)):
-            return value
-    return ""
-
-
 def _key_has(key, words):
     normalized = clean_text(key).lower().replace(" ", "")
     return any(word.lower().replace(" ", "") in normalized for word in words)
@@ -288,7 +274,7 @@ def _not_status_key(key):
 
 
 def extract_detail_fields(detail):
-    """從 API 公告 detail 擷取常用欄位；不從決標金額推算預算。"""
+    """從 API 公告 detail 擷取常用欄位。"""
     if not isinstance(detail, dict):
         detail = {}
     flat = flatten_detail(detail)
@@ -327,8 +313,6 @@ def extract_detail_fields(detail):
 
 
 def record_detail_json(record):
-    """保留公告完整 JSON，避免不同公告類型的欄位被整理時遺失。"""
-    import json
     try:
         return json.dumps(record, ensure_ascii=False, separators=(",", ":"), default=str)
     except (TypeError, ValueError):
@@ -336,17 +320,18 @@ def record_detail_json(record):
 
 
 # =========================================================
-# 3. API 呼叫與快取
+# 3. OpenFun API 呼叫與快取
 # =========================================================
-def request_json_response(url, params=None, timeout=REQUEST_TIMEOUT):
-    """JSON API 請求：保留 HTTP 狀態與錯誤訊息，支援有限次退避重試。"""
+def request_json_response(url, params=None, timeout=REQUEST_TIMEOUT, token=""):
+    """呼叫 pcc-api.openfun.app JSON API，依 swagger.json 擷取 error_code 與 message。"""
+    headers = build_headers(token)
     last_error = "API 連線失敗"
     for attempt in range(API_RETRY_COUNT + 1):
         try:
             response = requests.get(
                 url,
                 params=params,
-                headers=HEADERS,
+                headers=headers,
                 timeout=timeout,
             )
             try:
@@ -359,10 +344,15 @@ def request_json_response(url, params=None, timeout=REQUEST_TIMEOUT):
                     return payload, ""
                 return None, "API 回應不是有效 JSON"
 
+            err_code = ""
             message = ""
             if isinstance(payload, dict):
+                err_code = clean_text(payload.get("error_code"))
                 message = clean_text(payload.get("message") or payload.get("error"))
-            last_error = f"HTTP {response.status_code} {response.reason}" + (f"：{message}" if message else "")
+            detail_msg = " / ".join(x for x in (err_code, message) if x)
+            last_error = f"HTTP {response.status_code} {response.reason}" + (
+                f"：{detail_msg}" if detail_msg else ""
+            )
             if response.status_code not in (429, 500, 502, 503, 504) or attempt >= API_RETRY_COUNT:
                 return payload, last_error
         except requests.RequestException as exc:
@@ -373,33 +363,15 @@ def request_json_response(url, params=None, timeout=REQUEST_TIMEOUT):
     return None, last_error
 
 
-def request_json(url, params=None, timeout=REQUEST_TIMEOUT):
-    payload, _ = request_json_response(url, params=params, timeout=timeout)
-    return payload
-
-
 @st.cache_data(ttl=1800, show_spinner=False)
-def get_db_info():
-    payload = request_json(f"{API_BASE}/getinfo", timeout=10)
+def get_db_info(token_fingerprint=""):
+    payload, _ = request_json_response(f"{API_BASE}/getinfo", timeout=10)
     return payload if isinstance(payload, dict) else None
 
 
-def _history_record_key(record):
-    brief = record.get("brief") or {}
-    if not isinstance(brief, dict):
-        brief = {}
-    return (
-        clean_text(record.get("date")),
-        clean_text(record.get("filename")),
-        clean_text(record.get("job_number")),
-        clean_text(brief.get("type")),
-        clean_text(brief.get("title")),
-    )
-
-
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_tender_records(unit_id, job_number):
-    """只呼叫 OpenFun JSON /api/tender，取得單一標案完整公告歷程。"""
+def fetch_tender_records(unit_id, job_number, token_fingerprint=""):
+    """呼叫 /api/tender 取得單一標案完整公告歷程。"""
     unit_id = clean_text(unit_id)
     job_number = clean_text(job_number)
     if not unit_id or not job_number:
@@ -420,7 +392,6 @@ def fetch_tender_records(unit_id, job_number):
         return []
 
     records = unpack_records(payload)
-    # 案號可能因機關改制/歷史代碼掛在其他機關；依 API 回傳 matched_units 重查。
     if not records and isinstance(payload, dict):
         for matched in payload.get("matched_units", []) or []:
             if not isinstance(matched, dict):
@@ -436,24 +407,25 @@ def fetch_tender_records(unit_id, job_number):
                 if alternate_error:
                     error = alternate_error
 
-    cleaned_records = []
-    for item in records:
-        if isinstance(item, dict):
-            cleaned_records.append(dict(item))
+    cleaned_records = [dict(item) for item in records if isinstance(item, dict)]
 
     if not cleaned_records and isinstance(payload, dict):
+        err_code = clean_text(payload.get("error_code"))
         api_message = clean_text(payload.get("message") or payload.get("error"))
-        if api_message:
-            error = api_message
+        msg = " / ".join(x for x in (err_code, api_message) if x)
+        if msg:
+            error = msg
+
     return {"records": cleaned_records, "error": error}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_search_page(endpoint, params):
-    """搜尋公告清單；使用 API columns[] 取得摘要欄位，絕不抓取 HTML。"""
-    # requests 以 tuple list 傳送重複的 columns[] query parameter。
+def fetch_search_page(endpoint, params, token_fingerprint=""):
+    """搜尋公告清單並依 Token 權限附加 columns[]。"""
     query_params = list(params.items()) if isinstance(params, dict) else list(params)
-    query_params.extend(("columns[]", column) for column in SEARCH_COLUMNS)
+    for column in get_active_columns():
+        query_params.append(("columns[]", column))
+
     payload, error = request_json_response(f"{API_BASE}/{endpoint}", params=query_params)
     if isinstance(payload, dict):
         records = payload.get("records", [])
@@ -471,26 +443,16 @@ def latest_record(records):
 
 
 def get_latest_status(records, fallback_type=""):
-    """
-    以整個標案最新公告判斷狀態。
-    最新公告為無法決標時，類型顯示「無法決標」。
-    """
     latest = latest_record(records)
     if not latest:
         return clean_text(fallback_type)
-
     latest_type = get_record_type(latest)
     if is_no_award_type(latest_type):
         return "無法決標"
-
     return latest_type or clean_text(fallback_type)
 
 
 def choose_tender_records(records):
-    """
-    只用招標流程公告提供聯絡資訊、預算、期限與開標時間。
-    更正招標公告依日期新到舊優先；決標公告不覆蓋招標欄位。
-    """
     return [
         record
         for record in sort_records_newest_first(records)
@@ -498,9 +460,7 @@ def choose_tender_records(records):
     ]
 
 
-
 def get_record_source_url(record):
-    """只讀取 JSON API 的 source_url；不呼叫政府採購網頁面。"""
     detail = record.get("detail")
     candidates = [record.get("source_url")]
     if isinstance(detail, dict):
@@ -513,7 +473,7 @@ def get_record_source_url(record):
 
 
 def merge_tender_fields(records):
-    """以最新招標/更正招標公告優先，較早公告只補缺；保留原始 JSON。"""
+    """以最新招標／更正招標公告優先，較早公告只補缺。"""
     candidates = choose_tender_records(records)
     merged = {
         "聯絡人": "未提供",
@@ -525,8 +485,12 @@ def merge_tender_fields(records):
         "採購網連結": "",
     }
     empty_values = {
-        "聯絡人": "未提供", "聯絡電話": "未提供", "聯絡資訊": EMPTY_CONTACT,
-        "預算": EMPTY_BUDGET, "投標期限": EMPTY_DEADLINE, "開標時間": EMPTY_OPEN_TIME,
+        "聯絡人": "未提供",
+        "聯絡電話": "未提供",
+        "聯絡資訊": EMPTY_CONTACT,
+        "預算": EMPTY_BUDGET,
+        "投標期限": EMPTY_DEADLINE,
+        "開標時間": EMPTY_OPEN_TIME,
     }
     for record in candidates:
         detail = record.get("detail")
@@ -534,7 +498,6 @@ def merge_tender_fields(records):
         for field, empty in empty_values.items():
             if merged[field] == empty and fields.get(field, empty) != empty:
                 merged[field] = fields[field]
-        # listbyunit 回傳的 budget_amount 是 API 已整理的預算欄位，可作明確預算值補缺。
         if merged["預算"] == EMPTY_BUDGET:
             amount = record.get("budget_amount")
             if amount not in (None, "", 0, "0"):
@@ -551,20 +514,16 @@ def merge_tender_fields(records):
 
 
 def build_viewer_url(record, unit_id, job_number):
-    """建立標案檢視頁連結，盡可能附上公告日期及檔名參數。"""
     params = {
         "unit_id": clean_text(unit_id),
         "job_number": clean_text(job_number),
     }
-
     record_date = get_record_date(record)
     if record_date:
         params["date"] = record_date
-
     filename = clean_text(record.get("filename"))
     if filename:
         params["filename"] = filename
-
     return f"{VIEWER_BASE}?{urlencode(params)}"
 
 
@@ -626,17 +585,14 @@ def matches_tender_type(record_type, tender_type):
     return tender_type in clean_text(record_type)
 
 
-def search_tenders(
-    keyword,
-    job_no,
-    tender_type,
-    start_date,
-    end_date,
-    max_pages=25,
-):
+# =========================================================
+# 5. 搜尋邏輯
+# =========================================================
+def search_tenders(keyword, job_no, tender_type, start_date, end_date, max_pages=25):
     raw_records = []
     hit_page_limit = False
     api_errors = []
+    token_fp = get_configured_token()[-6:]
 
     start_int = int(start_date.strftime("%Y%m%d"))
     end_int = int(end_date.strftime("%Y%m%d"))
@@ -652,6 +608,7 @@ def search_tenders(
             records, payload, api_error = fetch_search_page(
                 "searchbytitle",
                 {"query": keyword, "page": page},
+                token_fingerprint=token_fp,
             )
             if api_error:
                 api_errors.append(f"searchbytitle 第 {page} 頁：{api_error}")
@@ -693,6 +650,7 @@ def search_tenders(
             records, _, api_error = fetch_search_page(
                 "listbydate",
                 {"date": current.strftime("%Y%m%d")},
+                token_fingerprint=token_fp,
             )
             if api_error:
                 api_errors.append(f"listbydate {current.strftime('%Y%m%d')}：{api_error}")
@@ -700,7 +658,6 @@ def search_tenders(
             current += timedelta(days=1)
             time.sleep(REQUEST_PAUSE_SECONDS)
 
-    # 先整理搜尋清單，搜尋完成後由主畫面自動批次取得每案公告歷程。
     grouped_records = {}
     grouped = {}
 
@@ -721,7 +678,6 @@ def search_tenders(
             continue
 
         if not unit_id or not job_number:
-            # 缺少機關代碼或案號時，保留可辨識的單筆公告。
             if matches_tender_type(get_record_type(record), tender_type):
                 row = build_enriched_row(record, [record])
                 key = (
@@ -736,7 +692,6 @@ def search_tenders(
         key = (unit_id, job_number)
         grouped_records.setdefault(key, []).append(record)
 
-    # 同一標案只顯示一列；以本次搜尋日期範圍內最新公告作為代表。
     for key, notices in grouped_records.items():
         ordered_notices = sort_records_newest_first(notices)
         if not ordered_notices:
@@ -746,10 +701,7 @@ def search_tenders(
         latest_type = get_record_type(latest_notice)
 
         if tender_type == "招標公告":
-            if not any(
-                is_tender_stage_type(get_record_type(item))
-                for item in ordered_notices
-            ):
+            if not any(is_tender_stage_type(get_record_type(item)) for item in ordered_notices):
                 continue
         elif tender_type == "無法決標":
             if not is_no_award_type(latest_type):
@@ -758,15 +710,10 @@ def search_tenders(
             if not is_award_type(latest_type):
                 continue
         elif tender_type != "全部":
-            if not any(
-                matches_tender_type(get_record_type(item), tender_type)
-                for item in ordered_notices
-            ):
+            if not any(matches_tender_type(get_record_type(item), tender_type) for item in ordered_notices):
                 continue
 
-        representative = latest_notice
-        # 此時 history 只傳入搜尋結果中的代表公告，避免觸發逐案歷程查詢。
-        grouped[key] = build_enriched_row(representative, [representative])
+        grouped[key] = build_enriched_row(latest_notice, [latest_notice])
 
     rows = list(grouped.values())
     rows.sort(
@@ -781,27 +728,28 @@ def search_tenders(
 
 
 # =========================================================
-# 6. 自動取得完整明細
+# 6. 自動取得完整明細（/api/tender）
 # =========================================================
 def enrich_rows_with_detail(df, indices):
-    """只透過 OpenFun JSON API 取得歷史明細；完全不連線官方 HTML 頁面。"""
     updated = df.copy()
     indices = list(indices)
     if not indices:
         return updated
 
-    jobs = {}
-    for index in indices:
-        row = updated.loc[index]
-        jobs[index] = (clean_text(row.get("機關代碼")), clean_text(row.get("標案案號")))
+    token_fp = get_configured_token()[-6:]
+    jobs = {
+        index: (clean_text(updated.loc[index].get("機關代碼")), clean_text(updated.loc[index].get("標案案號")))
+        for index in indices
+    }
 
     progress = st.progress(0, text=f"正在透過 JSON API 取得 {len(indices)} 筆標案完整資料…")
     histories = {}
     errors = {}
     completed = 0
+
     with ThreadPoolExecutor(max_workers=DETAIL_WORKERS) as pool:
         futures = {
-            pool.submit(fetch_tender_records, unit_id, job_no): index
+            pool.submit(fetch_tender_records, unit_id, job_no, token_fp): index
             for index, (unit_id, job_no) in jobs.items()
         }
         for future in as_completed(futures):
@@ -822,20 +770,23 @@ def enrich_rows_with_detail(df, indices):
             merged = merge_tender_fields(history)
             latest_status = get_latest_status(history, clean_text(updated.at[index, "原始類型"]))
             updated.at[index, "類型"] = latest_status
-            for field in ("聯絡人", "聯絡電話", "聯絡資訊", "預算", "投標期限", "開標時間"):
-                empty = {
-                    "聯絡人": "未提供", "聯絡電話": "未提供", "聯絡資訊": EMPTY_CONTACT,
-                    "預算": EMPTY_BUDGET, "投標期限": EMPTY_DEADLINE, "開標時間": EMPTY_OPEN_TIME,
-                }[field]
+            for field, empty in (
+                ("聯絡人", "未提供"),
+                ("聯絡電話", "未提供"),
+                ("聯絡資訊", EMPTY_CONTACT),
+                ("預算", EMPTY_BUDGET),
+                ("投標期限", EMPTY_DEADLINE),
+                ("開標時間", EMPTY_OPEN_TIME),
+            ):
                 if merged.get(field) != empty:
                     updated.at[index, field] = merged[field]
             url = merged.get("採購網連結", "")
             if url:
                 updated.at[index, "公告連結"] = url
 
-            # 將整個歷程以 JSON 原樣保存；不因欄位整理而丟失公告類型的特殊欄位。
-            import json
-            updated.at[index, "完整JSON明細"] = json.dumps(history, ensure_ascii=False, separators=(",", ":"), default=str)
+            updated.at[index, "完整JSON明細"] = json.dumps(
+                history, ensure_ascii=False, separators=(",", ":"), default=str
+            )
             updated.at[index, "抓取狀態"] = "JSON API 已取得完整公告歷程"
         else:
             error = errors.get(index, "")
@@ -849,8 +800,6 @@ def enrich_rows_with_detail(df, indices):
 # 7. Excel 匯出
 # =========================================================
 def to_excel_bytes(df):
-    """匯出一般清單及完整 API JSON 歷程兩個工作表。"""
-    import json
     output = BytesIO()
     export_df = df.drop(
         columns=["選取", "機關代碼", "原始日期", "原始類型", "API明細網址", "完整JSON明細"],
@@ -870,7 +819,6 @@ def to_excel_bytes(df):
                 continue
             brief = notice.get("brief") if isinstance(notice.get("brief"), dict) else {}
             raw_notice_json = json.dumps(notice, ensure_ascii=False, indent=2, default=str)
-            # Excel 單一儲存格最多約 32,767 字元；分段保存，避免長公告被截斷。
             chunks = [raw_notice_json[i:i + 30000] for i in range(0, len(raw_notice_json), 30000)] or [""]
             detail_row = {
                 "案名": clean_text(row.get("案名")),
@@ -905,14 +853,32 @@ def to_excel_bytes(df):
 
 
 # =========================================================
-# 8. 主畫面
+# 8. 主畫面與 Token 設定
 # =========================================================
-st.title("🏛️ 政府採購網標案搜尋與匯出系統")
-st.caption("資料完全以 OpenFun JSON API 為主，透過 /api/tender 取得公告歷程；不逐筆連線政府採購網 HTML。")
+with st.sidebar:
+    st.header("🔑 OpenFun Token 設定")
+    has_token_now = bool(get_configured_token())
+    st.caption(
+        f"目前 Token 狀態：{'✅ 已啟用（columns[] 上限 30 個）' if has_token_now else '⚠️ 未設定（columns[] 上限 3 個）'}"
+    )
+    token_input = st.text_input(
+        "臨時覆寫 OpenFun Token（選填）",
+        value=st.session_state.get("override_openfun_token", ""),
+        type="password",
+        help="建議於 Streamlit Secrets 設定 OPENFUN_API_TOKEN；若需臨時測試可在此貼上。",
+    )
+    if st.button("套用 Token 並清除快取", use_container_width=True):
+        st.session_state["override_openfun_token"] = token_input.strip()
+        st.cache_data.clear()
+        st.rerun()
 
-db_info = get_db_info()
+st.title("🏛️ 政府採購網標案搜尋與匯出系統")
+st.caption("依據 pcc-api.openfun.app/swagger.json 串接 JSON API（/api/getinfo、/api/searchbytitle、/api/listbydate、/api/tender）。")
+
+db_info = get_db_info(get_configured_token()[-6:])
 if db_info:
     latest_data = clean_text(db_info.get("最新資料時間"))
+    oldest_data = clean_text(db_info.get("最舊資料時間"))
     total_count = db_info.get("公告數", "")
     try:
         total_text = f"{int(total_count):,}"
@@ -921,8 +887,8 @@ if db_info:
 
     st.caption(
         f"📡 資料來源：pcc-api.openfun.app ｜ "
-        f"資料庫最新公告日期：**{latest_data or '未提供'}** ｜ "
-        f"總收錄筆數：**{total_text or '未提供'}** 筆"
+        f"資料區間：**{oldest_data or '未提供'}** ～ **{latest_data or '未提供'}** ｜ "
+        f"總公告數：**{total_text or '未提供'}** 筆"
     )
 
 with st.form("search_form"):
@@ -991,7 +957,6 @@ if submitted:
             )
             if not result_df.empty:
                 result_df = enrich_rows_with_detail(result_df, result_df.index.tolist())
-            # 新搜尋時清除舊案件的勾選狀態，避免相同列號沿用舊選取。
             for state_key in list(st.session_state.keys()):
                 if str(state_key).startswith("pick_"):
                     del st.session_state[state_key]
@@ -1000,7 +965,7 @@ if submitted:
 
 
 # =========================================================
-# 9. 搜尋結果與匯出（精簡列表）
+# 9. 搜尋結果與匯出
 # =========================================================
 if "search_df" in st.session_state:
     df = st.session_state["search_df"].copy()
@@ -1039,11 +1004,6 @@ if "search_df" in st.session_state:
     if df.empty:
         st.info("查無符合條件的標案。建議放寬日期區間或改選「全部」測試。")
     else:
-        st.caption(
-            "以下採單列列表顯示，每個標案只佔一列。"
-            "可直接勾選案件，再匯出 Excel；欄位較多時可左右滑動檢視。"
-        )
-
         select_all_col, clear_col, info_col = st.columns([1, 1, 3])
         if select_all_col.button("☑️ 全選", use_container_width=True):
             st.session_state["search_df"]["選取"] = True
@@ -1065,9 +1025,7 @@ if "search_df" in st.session_state:
         display_df = df[display_columns].copy()
 
         column_config = {
-            "選取": st.column_config.CheckboxColumn(
-                "選取", help="勾選要匯出的標案", default=False, width="small"
-            ),
+            "選取": st.column_config.CheckboxColumn("選取", help="勾選要匯出的標案", default=False, width="small"),
             "案名": st.column_config.TextColumn("標案名稱", width="large"),
             "招標機關": st.column_config.TextColumn("招標機關", width="medium"),
             "標案案號": st.column_config.TextColumn("標案案號", width="medium"),
@@ -1080,9 +1038,7 @@ if "search_df" in st.session_state:
             "聯絡電話": st.column_config.TextColumn("聯絡電話", width="medium"),
             "聯絡資訊": st.column_config.TextColumn("聯絡資訊", width="large"),
             "抓取狀態": st.column_config.TextColumn("抓取狀態", width="medium"),
-            "公告連結": st.column_config.LinkColumn(
-                "原始公告", display_text="開啟公告", width="small"
-            ),
+            "公告連結": st.column_config.LinkColumn("原始公告", display_text="開啟公告", width="small"),
         }
 
         edited_df = st.data_editor(
@@ -1105,24 +1061,20 @@ if "search_df" in st.session_state:
 
         if not selected_rows.empty:
             excel_data = to_excel_bytes(selected_rows)
-            filename = (
-                f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
-            )
+            filename = f"政府採購標案匯出_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
             st.download_button(
                 label=f"📥 匯出已選取的 {len(selected_rows):,} 筆案件為 Excel",
                 data=excel_data,
                 file_name=filename,
-                mime=(
-                    "application/vnd.openxmlformats-officedocument."
-                    "spreadsheetml.sheet"
-                ),
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 type="primary",
                 use_container_width=True,
             )
 
         with st.expander("🔧 明細抓取診斷"):
             st.write(
-                "資料來源：OpenFun JSON API（搜尋清單 + /api/tender 公告歷程）。本版本不會發送政府採購網 HTML 請求；API 未提供的欄位會標示未提供。完整公告原始 JSON 會放在 Excel 的「完整API明細」工作表。"
+                "資料來源：OpenFun JSON API（`pcc-api.openfun.app`）。"
+                "若你的 Token 支援更多詳細欄位，可在 `TOKEN_SEARCH_COLUMNS` 中新增完整欄位路徑（最多 30 個）。"
             )
             if api_errors:
                 st.error("搜尋 API 錯誤：\n" + "\n".join(api_errors[:20]))
