@@ -410,7 +410,12 @@ def get_record_source_url(record):
     detail = record.get("detail")
     candidates = [record.get("source_url")]
     if isinstance(detail, dict):
-        candidates.append(detail.get("source_url"))
+        # OpenFun /api/tender 的實際回傳格式通常將官方網址放在 detail.url，
+        # 不一定會提供 source_url。
+        candidates.extend([
+            detail.get("source_url"),
+            detail.get("url"),
+        ])
     for value in candidates:
         url = clean_text(value)
         if url.startswith("https://web.pcc.gov.tw/"):
