@@ -46,7 +46,6 @@ EMPTY_CONTACT = "詳見原公告"
 EMPTY_BUDGET = "未公開 / 詳見公告"
 EMPTY_DEADLINE = "未提供"
 EMPTY_OPEN_TIME = "未提供"
-EMPTY_SENTINELS = {"", "無", "不適用", "免填", "詳如招標文件", "詳公告", "同前次公告"}
 
 @st.cache_data(ttl=1800)
 def get_db_info():
@@ -90,24 +89,16 @@ def _flatten_detail(obj, prefix="", out=None):
             new_key = f"{prefix}:{k}" if prefix else str(k)
             if isinstance(v, (dict, list)):
                 _flatten_detail(v, new_key, out)
-            elif v is not None:
-                s = str(v).strip()
-                if s and s not in EMPTY_SENTINELS:
-                    out[new_key] = s
+            elif v is not None and str(v).strip() != "":
+                out[new_key] = " ".join(str(v).split())
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
             new_key = f"{prefix}[{idx}]" if prefix else f"[{idx}]"
             if isinstance(item, (dict, list)):
                 _flatten_detail(item, new_key, out)
-            elif item is not None:
-                s = str(item).strip()
-                if s and s not in EMPTY_SENTINELS:
-                    out[new_key] = s
+            elif item is not None and str(item).strip() != "":
+                out[new_key] = " ".join(str(item).split())
     return out
-
-def _clean_field_name(full_key: str) -> str:
-    raw = full_key.split(":")[-1].split("：")[-1].split("[")[0].strip()
-    return raw
 
 def extract_detail_fields(detail: dict) -> dict:
     """擷取聯絡資訊、預算金額、截止投標、開標時間與連結"""
@@ -122,40 +113,32 @@ def extract_detail_fields(detail: dict) -> dict:
     pcc_url = ""
 
     for full_key, val in flat.items():
-        seg = _clean_field_name(full_key)
-        if not seg or "是否" in seg:
-            continue
-
         # 聯絡資訊
-        if any(x in seg for x in ["聯絡人", "聯絡電話", "電子郵件", "承辦人", "承辦", "電話", "信箱", "傳真"]):
-            entry = f"{seg}: {val}"
+        if any(x in full_key for x in ["聯絡人", "聯絡電話", "電子郵件", "承辦人", "承辦", "電話", "信箱", "傳真"]) and "是否" not in full_key:
+            short_k = full_key.split(":")[-1].split("[")[0].strip()
+            entry = f"{short_k}: {val}"
             if entry not in contact_items:
                 contact_items.append(entry)
 
         # 預算金額
-        if seg == "預算金額" and not budget:
+        if "預算金額" in full_key and "是否" not in full_key and not budget:
             budget = val
-        elif "預算金額" in seg and not budget:
-            budget = val
-        elif any(x in seg for x in ["採購金額", "決標金額", "底價", "預算"]) and not fallback_budget:
-            fallback_budget = f"{seg}：{val}"
+        elif any(x in full_key for x in ["採購金額", "決標金額", "底價", "預算"]) and "是否" not in full_key and not fallback_budget:
+            short_k = full_key.split(":")[-1].split("[")[0].strip()
+            fallback_budget = f"{short_k}：{val}"
 
         # 投標期限（對應截止投標 / 截標）
-        if seg == "截止投標" and not deadline:
-            deadline = val
-        elif any(x in seg for x in ["截止投標", "截止收件", "截標"]) and not deadline:
+        if any(x in full_key for x in ["截止投標", "截止收件", "截標"]) and "是否" not in full_key and not deadline:
             deadline = val
 
         # 開標時間（對應開標時間 / 開標日期）
-        if seg == "開標時間" and not open_time:
-            open_time = val
-        elif any(x in seg for x in ["開標時間", "開標日期"]) and not open_time:
+        if any(x in full_key for x in ["開標時間", "開標日期"]) and "是否" not in full_key and not open_time:
             open_time = val
 
-        if "標案案號" in seg and not extra_job_no:
+        if "標案案號" in full_key and not extra_job_no:
             extra_job_no = val
 
-        if seg == "url" and val.startswith("http") and not pcc_url:
+        if full_key.split(":")[-1].strip() == "url" and val.startswith("http") and not pcc_url:
             pcc_url = val
 
     final_budget = budget if budget else (fallback_budget if fallback_budget else EMPTY_BUDGET)
@@ -172,7 +155,7 @@ def extract_detail_fields(detail: dict) -> dict:
 def build_enriched_fields_from_records(records: list, target_date_raw: str = "", target_type: str = "") -> dict:
     """
     以目標公告為主，若聯絡資訊、預算、投標期限、開標時間有缺漏，
-    自動從同案其他歷程公告（含招標/更正/開標紀錄）補齊，並保留「無法決標」類型顯示。
+    自動從同案其他歷程公告補齊，並保留「無法決標」類型顯示。
     """
     if not records:
         return {}
@@ -423,7 +406,7 @@ with st.form("search_form"):
     with col1:
         kw_input = st.text_input("標案名稱關鍵字（部分字串）", placeholder="例如：資訊系統、清潔、工程...")
     with col2:
-        job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：TCPB-S1151120-1 或 C0215-115004-2")
+        job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：1511B1")
     with col3:
         type_input = st.selectbox(
             "公告類型",
@@ -537,6 +520,11 @@ if "search_df" in st.session_state:
                 st.caption(f"API 網址：{raw_url}")
                 try:
                     r = requests.get(raw_url, headers=HEADERS, timeout=12)
-                    st.json(r.json())
+                    payload = r.json()
+                    st.json(payload)
+                    recs = payload.get("records", []) if isinstance(payload, dict) else []
+                    if recs and isinstance(recs[-1], dict):
+                        st.markdown("**最新一筆 `detail` 攤平欄位（供對照鍵名）：**")
+                        st.json(_flatten_detail(recs[-1].get("detail", {})))
                 except Exception as e:
                     st.error(f"讀取原始 JSON 失敗：{e}")
