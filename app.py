@@ -385,8 +385,23 @@ def fetch_official_detail(url):
         fields = parse_official_detail_html(html)
         fields["_official_status"] = "官方頁面已讀取"
         return fields
+    except requests.HTTPError as exc:
+        # 保留 HTTP 狀態碼，方便區分網站拒絕、限流或伺服器異常。
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        reason = clean_text(getattr(response, "reason", ""))
+        if status_code:
+            detail = f"HTTP {status_code}" + (f" {reason}" if reason else "")
+            if status_code == 403:
+                detail += "（網站拒絕自動化連線）"
+            elif status_code == 429:
+                detail += "（請求頻率受限）"
+            elif status_code in (500, 502, 503, 504):
+                detail += "（官方網站暫時異常）"
+            return {"_official_status": f"官方頁面連線失敗：{detail}"}
+        return {"_official_status": "官方頁面連線失敗：HTTPError（未取得狀態碼）"}
     except requests.RequestException as exc:
-        return {"_official_status": f"官方頁面連線失敗：{type(exc).__name__}"}
+        return {"_official_status": f"官方頁面連線失敗：{type(exc).__name__}：{clean_text(exc)}"}
 
 
 # =========================================================
