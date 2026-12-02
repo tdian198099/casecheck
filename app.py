@@ -40,6 +40,9 @@ HEADERS = {
     "Accept": "application/json"
 }
 
+TYPE_OPTIONS = ["招標公告", "更正公告", "公開徵求", "決標公告", "無法決標"]
+TENDER_STAGE_KEYWORDS = ("招標", "更正")
+
 @st.cache_data(ttl=1800)
 def get_db_info():
     try:
@@ -51,10 +54,10 @@ def get_db_info():
     return None
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_tender_detail(unit_id: str, job_number: str, target_date_raw: str = "", target_type: str = "") -> dict:
-    """呼叫單筆標案 API，精準匹配該次公告日期與類型，避免抓到舊次公告"""
+def fetch_tender_records(unit_id: str, job_number: str) -> list:
+    """呼叫單筆標案 API，回傳該標案所有公告紀錄清單"""
     if not unit_id or not job_number:
-        return {}
+        return []
     url = (
         f"https://pcc-api.openfun.app/api/tender"
         f"?unit_id={requests.utils.quote(unit_id)}&job_number={requests.utils.quote(job_number)}"
@@ -64,24 +67,30 @@ def fetch_tender_detail(unit_id: str, job_number: str, target_date_raw: str = ""
         if resp.status_code == 200:
             data = resp.json()
             if isinstance(data, dict):
-                if isinstance(data.get("detail"), dict):
-                    return data["detail"]
                 records = data.get("records", [])
-                if records and isinstance(records, list):
-                    # 1. 優先尋找與列表相同公告日期 + 相同公告類型的那一筆
-                    for rec in reversed(records):
-                        r_date = str(rec.get("date", "")).strip()
-                        r_type = str(rec.get("brief", {}).get("type", "")).strip()
-                        if target_date_raw and r_date == target_date_raw:
-                            if not target_type or target_type == r_type:
-                                return rec.get("detail", {})
-                    # 2. 若無完全一致，取陣列最後一筆（通常為最新一次公告）
-                    last_rec = records[-1]
-                    if isinstance(last_rec, dict):
-                        return last_rec.get("detail", {})
+                if isinstance(records, list) and records:
+                    return records
+                if isinstance(data.get("detail"), dict):
+                    return [data]
     except Exception:
         pass
-    return {}
+    return []
+
+def select_matching_record(records: list, target_date_raw: str = "", target_type: str = "") -> dict:
+    """從多筆歷程公告中挑選最符合目標日期與類型的那一筆，若無則取最新一筆"""
+    if not records:
+        return {}
+    for rec in reversed(records):
+        r_date = str(rec.get("date", "")).strip()
+        r_type = str(rec.get("brief", {}).get("type", "")).strip()
+        if target_date_raw and r_date == target_date_raw:
+            if not target_type or target_type == r_type:
+                return rec
+    for rec in reversed(records):
+        r_date = str(rec.get("date", "")).strip()
+        if target_date_raw and r_date == target_date_raw:
+            return rec
+    return records[-1] if isinstance(records[-1], dict) else {}
 
 def _flatten_detail(obj, prefix="", out=None):
     """將可能含巢狀的 detail 攤平成 {完整路徑: 值} 字典"""
@@ -161,7 +170,25 @@ def extract_detail_fields(detail: dict) -> dict:
         "採購網連結": pcc_url,
     }
 
-def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: datetime, end_date: datetime, max_pages: int = 25):
+def matches_selected_types(r_type: str, selected_types: list) -> bool:
+    """檢查公告類型是否符合多選條件（未選任何類型時視為全部）"""
+    if not selected_types:
+        return True
+    return any(t in r_type for t in selected_types)
+
+def is_tender_or_amendment_stage(r_type: str) -> bool:
+    """判斷該公告是否屬於招標或更正階段"""
+    return any(kw in r_type for kw in TENDER_STAGE_KEYWORDS)
+
+def search_tenders(
+    keyword: str,
+    job_no: str,
+    selected_types: list,
+    include_stage_history: bool,
+    start_date: datetime,
+    end_date: datetime,
+    max_pages: int = 25
+):
     raw_records = []
     hit_page_limit = False
     start_int = int(start_date.strftime("%Y%m%d"))
@@ -214,12 +241,13 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
     parsed_rows = []
     seen_keys = set()
     target_job = job_no.strip().lower()
+    want_tender_or_amend = any(t in ("招標公告", "更正公告") for t in selected_types)
 
     for rec in raw_records:
         brief = rec.get("brief", {})
         detail = rec.get("detail", {})
         r_title = brief.get("title", "")
-        r_type = brief.get("type", "")
+        r_type = str(brief.get("type", "")).strip()
         r_job_no = str(rec.get("job_number", "")).strip()
         r_unit_id = str(rec.get("unit_id", "")).strip()
         r_unit_name = str(rec.get("unit_name", "")).strip()
@@ -235,11 +263,21 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
             if not (match_main or match_extra):
                 continue
 
-        if tender_type != "全部":
-            if tender_type not in r_type:
-                continue
+        type_matched = matches_selected_types(r_type, selected_types)
+        stage_matched = False
 
-        dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, r_type)
+        # 若勾選「日期區間內有異動且本身屬於招標／更正階段」，且當前單筆類型未直接命中，則查歷程確認
+        if not type_matched and include_stage_history and want_tender_or_amend and r_unit_id and combined_job_no:
+            hist_records = fetch_tender_records(r_unit_id, combined_job_no)
+            if any(is_tender_or_amend_stage(str(h.get("brief", {}).get("type", ""))) for h in hist_records):
+                stage_matched = True
+
+        if not (type_matched or stage_matched):
+            continue
+
+        display_type = r_type if type_matched or not stage_matched else f"{r_type}（含招標/更正歷程）"
+
+        dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, display_type)
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
@@ -254,7 +292,8 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
             "招標機關": r_unit_name,
             "機關代碼": r_unit_id,
             "原始日期": r_date_raw,
-            "類型": r_type,
+            "原始類型": r_type,
+            "類型": display_type,
             "聯絡資訊": extra["聯絡資訊"],
             "預算": extra["預算"],
             "公告時間": r_date_fmt,
@@ -273,12 +312,16 @@ def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
 
     for i, idx in enumerate(indices, start=1):
         row = updated.loc[idx]
-        detail = fetch_tender_detail(
+        records = fetch_tender_records(
             str(row.get("機關代碼", "")),
-            str(row.get("標案案號", "")),
-            target_date_raw=str(row.get("原始日期", "")),
-            target_type=str(row.get("類型", ""))
+            str(row.get("標案案號", ""))
         )
+        matched_rec = select_matching_record(
+            records,
+            target_date_raw=str(row.get("原始日期", "")),
+            target_type=str(row.get("原始類型", ""))
+        )
+        detail = matched_rec.get("detail", {}) if isinstance(matched_rec, dict) else {}
         if detail:
             extra = extract_detail_fields(detail)
             updated.at[idx, "聯絡資訊"] = extra["聯絡資訊"]
@@ -295,7 +338,7 @@ def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
 
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
     output = BytesIO()
-    export_df = df.drop(columns=["選取", "機關代碼", "原始日期"], errors="ignore")
+    export_df = df.drop(columns=["選取", "機關代碼", "原始日期", "原始類型"], errors="ignore")
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="標案清單")
     return output.getvalue()
@@ -312,15 +355,16 @@ if db_info:
     st.caption(f"📡 資料來源：pcc-api.openfun.app ｜ 資料庫最新公告日期：**{latest}** ｜ 總收錄筆數：**{total:,}** 筆")
 
 with st.form("search_form"):
-    col1, col2, col3 = st.columns([2, 1.5, 1.5])
+    col1, col2, col3 = st.columns([2, 1.5, 2])
     with col1:
         kw_input = st.text_input("標案名稱關鍵字（部分字串）", placeholder="例如：資訊系統、清潔、工程...")
     with col2:
-        job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：115A001")
+        job_input = st.text_input("標案案號（部分或完整）", placeholder="例如：115A001 或 PD15907L226")
     with col3:
-        type_input = st.selectbox(
-            "公告類型",
-            ["全部", "招標公告", "公開徵求", "決標公告", "無法決標"]
+        selected_types = st.multiselect(
+            "公告類型（可多選；留空＝全部）",
+            TYPE_OPTIONS,
+            default=["招標公告", "更正公告"]
         )
 
     col4, col5, col6 = st.columns([1.5, 1.5, 1])
@@ -331,6 +375,11 @@ with st.form("search_form"):
     with col6:
         max_pages = st.number_input("關鍵字最大翻頁數", min_value=5, max_value=100, value=25, step=5)
 
+    include_stage_history = st.checkbox(
+        "日期區間內有異動，且該案本身屬於「招標／更正」階段也一併納入（避免漏掉近期異動但原招標日較早的案件）",
+        value=True
+    )
+
     submitted = st.form_submit_button("🔍 開始搜尋採購網公告", type="primary", use_container_width=True)
 
 if submitted:
@@ -339,7 +388,13 @@ if submitted:
     else:
         with st.spinner("正在向政府採購資料庫抓取資料，請稍候..."):
             df_result, raw_count, hit_limit = search_tenders(
-                kw_input, job_input, type_input, start_d, end_d, max_pages=int(max_pages)
+                kw_input,
+                job_input,
+                selected_types,
+                include_stage_history,
+                start_d,
+                end_d,
+                max_pages=int(max_pages)
             )
             st.session_state["search_df"] = df_result
             st.session_state["search_meta"] = (raw_count, hit_limit)
@@ -357,7 +412,7 @@ if "search_df" in st.session_state:
         st.warning("⚠️ 該關鍵字總頁數超過目前設定的「最大翻頁數」，若仍漏件可調高翻頁數或縮小日期區間。")
 
     if df.empty:
-        st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 先選「全部」類型測試 3) 確認上方「最新公告日期」是否已包含目標日期。")
+        st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 清空或調整公告類型多選 3) 確認上方「最新公告日期」是否已包含目標日期。")
     else:
         col_btn1, col_btn2, _, _ = st.columns([1, 1.2, 2.3, 3.5])
         if col_btn1.button("✅ 全選"):
@@ -367,7 +422,7 @@ if "search_df" in st.session_state:
             st.session_state["search_df"]["選取"] = False
             st.rerun()
 
-        hidden_cols = {"機關代碼", "原始日期"}
+        hidden_cols = {"機關代碼", "原始日期", "原始類型"}
         display_cols = [c for c in df.columns if c not in hidden_cols]
         edited_df = st.data_editor(
             df[display_cols],
