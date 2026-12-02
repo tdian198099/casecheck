@@ -42,35 +42,56 @@ def get_db_info():
         pass
     return None
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_tender_detail(unit_id: str, job_number: str) -> dict:
+    """呼叫單筆標案 API 取得完整 detail 字典"""
+    if not unit_id or not job_number:
+        return {}
+    url = f"https://pcc-api.openfun.app/api/tender?unit_id={requests.utils.quote(unit_id)}&job_number={requests.utils.quote(job_number)}"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=12)
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict):
+                if isinstance(data.get("detail"), dict):
+                    return data["detail"]
+                records = data.get("records", [])
+                if records and isinstance(records[0], dict) and isinstance(records[0].get("detail"), dict):
+                    return records[0]["detail"]
+    except Exception:
+        pass
+    return {}
+
 def extract_detail_fields(detail: dict) -> dict:
     contact_parts = []
-    budget = "未公開 / 詳見公告"
-    deadline = "未提供"
-    open_time = "未提供"
+    budget = ""
+    deadline = ""
+    open_time = ""
     extra_job_no = ""
     pcc_url = ""
 
     for k, v in detail.items():
-        if not isinstance(v, str):
+        if not isinstance(v, str) or not v.strip():
             continue
+        val = v.strip()
         if any(x in k for x in ["聯絡人", "聯絡電話", "電子郵件", "承辦人"]):
-            contact_parts.append(f"{k.split(':')[-1]}: {v}")
-        if any(x in k for x in ["預算金額", "採購金額", "決標金額"]) and budget == "未公開 / 詳見公告":
-            budget = f"{k.split(':')[-1]}：{v}"
-        if any(x in k for x in ["截止投標", "截止收件"]):
-            deadline = v
-        if "開標時間" in k:
-            open_time = v
+            contact_parts.append(f"{k.split(':')[-1]}: {val}")
+        if any(x in k for x in ["預算金額", "採購金額", "決標金額"]) and not budget:
+            budget = f"{k.split(':')[-1]}：{val}"
+        if any(x in k for x in ["截止投標", "截止收件"]) and not deadline:
+            deadline = val
+        if "開標時間" in k and not open_time:
+            open_time = val
         if "標案案號" in k and not extra_job_no:
-            extra_job_no = v.strip()
-        if k == "url":
-            pcc_url = v
+            extra_job_no = val
+        if k == "url" and not pcc_url:
+            pcc_url = val
 
     return {
         "聯絡資訊": " | ".join(contact_parts) if contact_parts else "詳見原公告",
-        "預算": budget,
-        "投標期限": deadline,
-        "開標時間": open_time,
+        "預算": budget if budget else "未公開 / 詳見公告",
+        "投標期限": deadline if deadline else "未提供",
+        "開標時間": open_time if open_time else "未提供",
         "detail_job_no": extra_job_no,
         "採購網連結": pcc_url
     }
@@ -81,7 +102,6 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
     start_int = int(start_date.strftime("%Y%m%d"))
     end_int = int(end_date.strftime("%Y%m%d"))
 
-    # 策略 A：有輸入名稱關鍵字 -> 用 searchbytitle 抓多頁，再依日期區間篩選
     if keyword.strip():
         page = 1
         while page <= max_pages:
@@ -110,8 +130,6 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
                 hit_page_limit = True
             page += 1
             time.sleep(0.25)
-
-    # 策略 B：未輸入名稱關鍵字 -> 依日期逐日抓 listbydate
     else:
         delta = (end_date - start_date).days
         if delta > 21:
@@ -146,19 +164,16 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
         extra = extract_detail_fields(detail)
         combined_job_no = r_job_no or extra["detail_job_no"]
 
-        # 過濾案號（同時比對 rec.job_number 與 detail 內的標案案號）
         if target_job:
             match_main = target_job in r_job_no.lower()
             match_extra = target_job in extra["detail_job_no"].lower()
             if not (match_main or match_extra):
                 continue
 
-        # 過濾類型
         if tender_type != "全部":
             if tender_type not in r_type:
                 continue
 
-        # 避免重複資料
         dedup_key = (r_unit_id, combined_job_no, r_date_raw, r_title, r_type)
         if dedup_key in seen_keys:
             continue
@@ -172,6 +187,7 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
             "案名": r_title,
             "標案案號": combined_job_no,
             "招標機關": r_unit_name,
+            "機關代碼": r_unit_id,
             "類型": r_type,
             "聯絡資訊": extra["聯絡資訊"],
             "預算": extra["預算"],
@@ -183,9 +199,32 @@ def search_tenders(keyword: str, job_no: str, tender_type: str, start_date: date
 
     return pd.DataFrame(parsed_rows), len(raw_records), hit_page_limit
 
+def enrich_rows_with_detail(df: pd.DataFrame, indices) -> pd.DataFrame:
+    """針對指定列呼叫 /api/tender 補齊聯絡資訊、預算、投標期限與開標時間"""
+    updated = df.copy()
+    total = len(indices)
+    progress = st.progress(0, text="正在補抓單筆標案明細...")
+
+    for i, idx in enumerate(indices, start=1):
+        row = updated.loc[idx]
+        detail = fetch_tender_detail(str(row.get("機關代碼", "")), str(row.get("標案案號", "")))
+        if detail:
+            extra = extract_detail_fields(detail)
+            updated.at[idx, "聯絡資訊"] = extra["聯絡資訊"]
+            updated.at[idx, "預算"] = extra["預算"]
+            updated.at[idx, "投標期限"] = extra["投標期限"]
+            updated.at[idx, "開標時間"] = extra["開標時間"]
+            if extra["採購網連結"].startswith("http"):
+                updated.at[idx, "公告連結"] = extra["採購網連結"]
+        progress.progress(i / total, text=f"正在補抓單筆標案明細（{i}/{total}）...")
+        time.sleep(0.25)
+
+    progress.empty()
+    return updated
+
 def to_excel_bytes(df: pd.DataFrame) -> bytes:
     output = BytesIO()
-    export_df = df.drop(columns=["選取"], errors="ignore")
+    export_df = df.drop(columns=["選取", "機關代碼"], errors="ignore")
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         export_df.to_excel(writer, index=False, sheet_name="標案清單")
     return output.getvalue()
@@ -243,7 +282,7 @@ if "search_df" in st.session_state:
     if df.empty:
         st.info("查無符合條件的標案。建議：1) 放寬日期區間 2) 先選「全部」類型測試 3) 確認上方「最新公告日期」是否已包含目標日期。")
     else:
-        col_btn1, col_btn2, _ = st.columns([1, 1, 6])
+        col_btn1, col_btn2, col_btn3, col_btn4 = st.columns([1, 1.2, 2.3, 3.5])
         if col_btn1.button("✅ 全選"):
             st.session_state["search_df"]["選取"] = True
             st.rerun()
@@ -251,8 +290,9 @@ if "search_df" in st.session_state:
             st.session_state["search_df"]["選取"] = False
             st.rerun()
 
+        display_cols = [c for c in df.columns if c != "機關代碼"]
         edited_df = st.data_editor(
-            df,
+            df[display_cols],
             column_config={
                 "選取": st.column_config.CheckboxColumn("勾選", default=False, width="small"),
                 "公告連結": st.column_config.LinkColumn(
@@ -268,7 +308,22 @@ if "search_df" in st.session_state:
             use_container_width=True
         )
 
-        selected_rows = edited_df[edited_df["選取"] == True]
+        # 將使用者在表格上的勾選狀態同步回 session_state
+        st.session_state["search_df"]["選取"] = edited_df["選取"].values
+        selected_indices = edited_df.index[edited_df["選取"] == True].tolist()
+
+        col_act1, col_act2 = st.columns([2, 2])
+        with col_act1:
+            if selected_indices and st.button(f"🔎 補抓已勾選 {len(selected_indices)} 筆完整明細", use_container_width=True):
+                st.session_state["search_df"] = enrich_rows_with_detail(st.session_state["search_df"], selected_indices)
+                st.rerun()
+        with col_act2:
+            top_n = min(len(df), 20)
+            if top_n > 0 and st.button(f"⚡ 補抓前 {top_n} 筆完整明細", use_container_width=True):
+                st.session_state["search_df"] = enrich_rows_with_detail(st.session_state["search_df"], list(range(top_n)))
+                st.rerun()
+
+        selected_rows = st.session_state["search_df"][st.session_state["search_df"]["選取"] == True]
         st.markdown(f"目前已勾選 **{len(selected_rows)}** 筆案件。")
 
         if len(selected_rows) > 0:
